@@ -13,7 +13,7 @@ const bootstrapScript = [
   .map((match) => match[1])
   .find((script) => script.includes("loadMultiGameRuntime"));
 const expectedRuntimeFiles = [
-  "embedded-hud.js",
+  "embedded-hud.js?v=long-press-1",
   "patch.decrypted_readable.js",
   "src/settings.da7ef.js",
   "game-defines.a175e.js",
