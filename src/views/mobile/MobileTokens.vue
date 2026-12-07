@@ -1,11 +1,20 @@
 ﻿<template>
   <div class="mobile-page-embed">
-    <TokenImport />
+    <TokenImport v-bind="props" />
   </div>
 </template>
 
 <script setup>
 import TokenImport from '@/views/TokenImport/TokenImport.vue'
+
+const props = defineProps({
+  token: String,
+  name: String,
+  server: String,
+  wsUrl: String,
+  api: String,
+  auto: Boolean,
+})
 </script>
 
 <style scoped>

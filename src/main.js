@@ -43,16 +43,19 @@ initTheme();
 initAccent();
 document.documentElement.classList.toggle("reduce-motion", localStorage.getItem("theme-animations") === "false");
 
-// 挂载应用
-app.mount("#app");
-
 // 检测是否是 Capacitor (APK) 环境
 const isCapacitor = () => {
   return typeof (window).Capacitor !== 'undefined' && (window).Capacitor.isNativePlatform();
 };
-// Apply the native-platform class after the DOM is mounted.
-nextTick(() => {
-  if (isCapacitor()) {
-    document.body.classList.add('capacitor-app');
-  }
+
+// Keep the HTML retry control available until the initial route can render.
+router.isReady().then(async () => {
+  app.mount("#app");
+  document.dispatchEvent(new Event("app:mounted"));
+
+  await nextTick();
+  if (isCapacitor()) document.body.classList.add('capacitor-app');
+}).catch((error) => {
+  console.error("应用启动失败", error);
+  document.dispatchEvent(new Event("app:startup-error"));
 });

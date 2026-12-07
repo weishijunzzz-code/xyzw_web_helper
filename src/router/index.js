@@ -17,6 +17,15 @@ const safeImport = (importFn) => {
 
 const generatedRoutes = autoRoutes.routes ?? [];
 
+const tokenImportProps = ({ query }) => ({
+  token: query.token,
+  name: query.name,
+  server: query.server,
+  wsUrl: query.wsUrl,
+  api: query.api,
+  auto: query.auto === 'true',
+});
+
 const my_routes = [
   {
     path: "/",
@@ -62,14 +71,7 @@ const my_routes = [
           title: 'Token管理',
           requiresToken: false
         },
-        props: route => ({
-          token: route.query.token,
-          name: route.query.name,
-          server: route.query.server,
-          wsUrl: route.query.wsUrl,
-          api: route.query.api,
-          auto: route.query.auto === 'true'
-        })
+        props: tokenImportProps
       },
       {
         path: 'dashboard',
@@ -212,7 +214,8 @@ const my_routes = [
         meta: {
           title: 'Token管理',
           requiresToken: false
-        }
+        },
+        props: tokenImportProps
       },
       {
         path: 'game-features',
@@ -274,7 +277,8 @@ const my_routes = [
         name: 'MobileCloudTasks',
         redirect: (to) => ({
           path: '/mobile/task-scheduler',
-          query: { ...to.query, tab: 'cloud' }
+          query: { ...to.query, tab: 'cloud' },
+          hash: to.hash,
         })
       },
       {
@@ -377,8 +381,9 @@ router.beforeEach((to, from, next) => {
       next('/mobile/dashboard')
       return
     }
-    // 移动端Token检查
-    if (to.meta.requiresToken && !tokenStore.hasTokens) {
+    // 云端任务使用自己的登录，只有本地定时任务需要本地账号。
+    const isCloudScheduler = to.name === 'MobileTaskScheduler' && to.query.tab === 'cloud'
+    if (to.meta.requiresToken && !tokenStore.hasTokens && !isCloudScheduler) {
       next('/mobile/tokens')
       return
     }
@@ -387,10 +392,10 @@ router.beforeEach((to, from, next) => {
   }
 
   // 移动端设备访问PC端路由时，自动重定向到移动端对应路由
-  if (isMobileDevice() && to.path.startsWith('/admin')) {
+  if (isMobileDevice() && (to.path.startsWith('/admin') || to.name === 'TokenImport')) {
     const mobileRoute = pcToMobileRouteMap[to.name]
     if (mobileRoute) {
-      next(mobileRoute)
+      next({ path: mobileRoute, query: to.query, hash: to.hash })
       return
     }
   }

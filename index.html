@@ -21,6 +21,53 @@
     <!-- 预加载关键资源 -->
     <link rel="preconnect" href="https://xxz-xyzw.hortorgames.com" />
     <link rel="dns-prefetch" href="https://xxz-xyzw.hortorgames.com" />
+
+    <script>
+      (() => {
+        const timeoutMs = 15000;
+        const deadline = Date.now() + timeoutMs;
+        const listeners = new AbortController();
+        const options = { signal: listeners.signal };
+        let failed = false;
+
+        function checkStartup() {
+          if (!failed && Date.now() < deadline) return;
+
+          const loading = document.getElementById('app-startup');
+          if (!loading) return;
+
+          loading.querySelector('.loading-spinner').hidden = true;
+          loading.querySelector('span').textContent = failed
+            ? '应用加载失败，请重新加载'
+            : '应用加载时间过长，可以重新加载';
+          loading.querySelector('button').hidden = false;
+        }
+
+        function failStartup() {
+          failed = true;
+          checkStartup();
+        }
+
+        window.addEventListener('error', (event) => {
+          const target = event.target;
+          if (target.type === 'module' || target.rel === 'modulepreload') {
+            failStartup();
+          }
+        }, { ...options, capture: true });
+        window.addEventListener('pageshow', checkStartup, options);
+        document.addEventListener('visibilitychange', () => {
+          if (!document.hidden) checkStartup();
+        }, options);
+        document.addEventListener('DOMContentLoaded', checkStartup, options);
+        document.addEventListener('app:startup-error', failStartup, options);
+
+        const timer = setTimeout(checkStartup, timeoutMs);
+        document.addEventListener('app:mounted', () => {
+          clearTimeout(timer);
+          listeners.abort();
+        }, { ...options, once: true });
+      })();
+    </script>
     
     <style>
       * {
@@ -79,6 +126,17 @@
         border-top-color: #2563EB;
         border-radius: 50%;
         animation: spin 1s linear infinite;
+      }
+
+      #app-startup-retry {
+        background: #2563EB;
+        color: white;
+        border: 0;
+        border-radius: 6px;
+        min-height: 44px;
+        padding: 0 16px;
+        font: inherit;
+        cursor: pointer;
       }
 
       @keyframes spin {
@@ -159,9 +217,10 @@
     </div>
 
     <div id="app">
-      <div class="loading">
-        <div class="loading-spinner"></div>
+      <div id="app-startup" class="loading" role="status">
+        <div class="loading-spinner" aria-hidden="true"></div>
         <span>正在加载应用...</span>
+        <button id="app-startup-retry" type="button" onclick="window.location.reload()" hidden>重新加载</button>
       </div>
     </div>
 

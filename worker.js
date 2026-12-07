@@ -117,6 +117,21 @@ export default {
     // If env.ASSETS is available (e.g. in Cloudflare Pages Functions), use it to fetch static assets
     if (env.ASSETS) {
       const assetResponse = await env.ASSETS.fetch(request);
+      const contentType = assetResponse.headers.get("Content-Type") ?? "";
+      // Pages can serve the SPA HTML for a missing asset, including an old chunk URL.
+      if (
+        url.pathname.startsWith("/assets/") &&
+        (assetResponse.status === 404 || /^text\/html\b/i.test(contentType))
+      ) {
+        return new Response(request.method === "HEAD" ? null : "Not Found", {
+          status: 404,
+          headers: {
+            "Cache-Control": "no-store",
+            "Content-Type": "text/plain; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
       // SPA 回退：非静态资源路径未命中时返回 index.html。
       // 不用 _redirects 的 `/* /index.html 200`，它会与 Pages 的 clean-url 重定向
       // 形成无限循环而被忽略，导致深层路由（如 /mobile/game-features）404。
