@@ -212,7 +212,6 @@
     <n-modal
       v-model:show="showTaskDetails"
       preset="card"
-      title="每日任务详情"
       style="width: 90%; max-width: 400px"
     >
       <template #header>
@@ -431,7 +430,7 @@ const syncCompleteFromServer = async (resp, { silent = false } = {}) => {
     if (!isConnected.value) throw new Error("WebSocket 已断开，任务状态未知");
     if (configTokenId !== tokenId || !configRequest) {
       configTokenId = tokenId;
-      configRequest = loadDailyTaskConfig(tokenStore, tokenId);
+      configRequest = loadDailyTaskConfig();
     }
     const config = await configRequest;
     if (

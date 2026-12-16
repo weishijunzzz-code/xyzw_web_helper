@@ -1,4 +1,6 @@
 import { isRetiredTreasureTask } from "../../src/utils/batch/constants.js";
+import { loadDailyTaskConfig } from '../../src/utils/dailyTaskState.js';
+import { getCloudAccountConcurrency } from '../../src/utils/cloudTaskConcurrency.js';
 import { acquireAccount, createAccountSession } from './accountSessions.js';
 import { canClaim, countRacingRefreshTickets, gradeLabel, isBigPrize, normalizeCars, shouldSendCar } from './batch/carUtils.js';
 /**
@@ -20,7 +22,7 @@ import { createTasksLegacy } from './batch/tasksLegacy.js';
 import { createTasksStore } from './batch/tasksStore.js';
 import { createTasksTower } from './batch/tasksTower.js';
 import { createTasksXuanwuBlessing } from './batch/tasksXuanwuBlessing.js';
-import { accountSummary, aggregateStatus } from './executionResults.js';
+import { accountSummary, aggregateStatus, scheduledItemKey, summarizeScheduledAccounts } from './executionResults.js';
 import { gameLogger } from './logger.js';
 import { createServerDeps } from './serverDeps.js';
 
@@ -144,12 +146,13 @@ function createTaskEnvironment(task, userId, db, gameManager, session) {
     session,
     pushService: gameManager.push,
     tokenIds,
-    maxActive: settings.maxActive || 3,
     commandDelay: settings.commandDelay || 500,
     taskDelay: settings.taskDelay || 1000,
   });
 
+  deps.batchSettings.maxActive = 1;
   deps.dailyRetrySteps = task.retrySteps?.[tokenIds[0]];
+  deps.dailyRetryRewardChecks = task.retryRewardChecks?.[tokenIds[0]];
 
   // 注入活动状态辅助函数
   deps.getActivityStatus = getActivityStatus;
@@ -187,65 +190,120 @@ function createTaskEnvironment(task, userId, db, gameManager, session) {
 }
 
 // All trigger paths use this scheduler. Account leases are held outside module cleanup.
-export async function executeScheduledTask(task, userId, db, gameManager) {
+export async function executeScheduledTask(task, userId, db, gameManager, { progress, onCheckpoint, accountSessionOptions, dailyRewardOptions } = {}) {
   const ids = [...new Set(task.tokenIds || [])];
-  const selected = task.settings?.selectedTasks || [];
+  const selected = [...new Set(task.settings?.selectedTasks || [])];
   if (!ids.length || !selected.length) return { status: 'skip', reason: '未选择账号或任务', results: [] };
   const mode = task.settings?.executionMode === 'account' ? 'account' : 'task';
-  const maxActive = Math.max(1, Math.floor(Number(task.batchSettings?.maxActive ?? task.settings?.maxActive) || 3));
-  const results = new Map(selected.map(name => [name, []]));
+  const accountConcurrency = Math.min(getCloudAccountConcurrency(task.settings?.maxActive), ids.length);
+  const entries = [...(progress?.entries || [])];
+  const active = new Map();
+  const recorded = new Set(entries.map(({ task: name, account }) => scheduledItemKey(name, account.id)));
+  const pending = (id, name) => !recorded.has(scheduledItemKey(name, id)) &&
+    (!task.retrySelection || task.retrySelection.some(item => item.tokenId === id && item.task === name));
+  const checkpoint = () => onCheckpoint?.({ entries: [...entries], active: [...active.values()] });
+  const markActive = (task, id, name, stage) => {
+    active.set(scheduledItemKey(task, id), { task, id, name, stage });
+    return checkpoint();
+  };
+  const record = (name, account) => {
+    const key = scheduledItemKey(name, account.id);
+    entries.push({ task: name, account });
+    recorded.add(key);
+    active.delete(key);
+    return checkpoint();
+  };
   const logs = [];
-  const tokens = db.getAllTokens(userId);
+  const tokens = new Map(db.getAllTokens(userId).map(token => [token.id, token]));
+  const loadDailyConfig = dailyRewardOptions?.loadConfig ?? loadDailyTaskConfig;
+  let dailyConfigRequest;
+  const loadRunDailyConfig = () => {
+    dailyConfigRequest ??= Promise.resolve().then(loadDailyConfig).catch(error => {
+      dailyConfigRequest = undefined;
+      throw error;
+    });
+    return dailyConfigRequest;
+  };
   const runAccount = async (id, names) => {
     const release = await acquireAccount(gameManager, userId, id);
-    const session = createAccountSession(gameManager, userId, id);
+    let session;
     let unavailable = null;
     let sessionUsed = false;
     try {
+      session = createAccountSession(gameManager, userId, id, accountSessionOptions);
+      const token = tokens.get(id);
       for (const name of names) {
-        if (task.retrySelection && !task.retrySelection.some(item => item.tokenId === id && item.task === name)) continue;
-        const token = tokens.find(t => t.id === id);
         if (isRetiredTreasureTask(name)) {
           const reason = '咸王宝库玩法已下线';
-          results.get(name).push({ id, name: token?.name || id, status: 'skip', reason });
+          await record(name, { id, name: token?.name || id, status: 'skip', reason });
           logs.push({ time: new Date().toLocaleTimeString(), message: reason, type: 'warning' });
           continue;
         }
-        session.beginTask();
-        sessionUsed = true;
+        await markActive(name, id, token?.name || id, 'preflight');
+        const dailyTask = name === 'startBatch';
+        session.beginTask({ dailyTask });
         let detail;
+        let dailyConfig;
         try {
-          if (unavailable) { const error = new Error(`账号未就绪，未执行：${unavailable}`); error.stage = 'preflight'; throw error; }
+          if (unavailable) {
+            const error = new Error(`账号未就绪，未执行：${unavailable.reason}`);
+            error.stage = 'preflight';
+            error.retryEligible = unavailable.retryEligible;
+            throw error;
+          }
           if (!token) { const error = new Error('账号不存在'); error.permanent = true; throw error; }
+          if (dailyTask && needsDailyConfig(task.retrySteps?.[id])) {
+            dailyConfig = prefetchDailyConfig({ loadConfig: loadRunDailyConfig, clock: session.dailyClock });
+          }
+          sessionUsed = true;
           await session.ensure();
           const single = { ...task, tokenIds: [id], settings: { ...task.settings, selectedTasks: [name] } };
           const { deps, modules } = createTaskEnvironment(single, userId, db, gameManager, session);
+          deps.dailyRewardOptions = dailyRewardOptions;
+          deps.dailyConfig = dailyConfig;
+          await markActive(name, id, token.name || id, 'execution');
           const outcome = await executeSelectedTasks(single, deps, modules);
           detail = outcome.results[0]?.accounts?.details?.[0] || { id, name: token.name, status: outcome.status, reason: outcome.results[0]?.reason || outcome.results[0]?.error };
           logs.push(...(outcome.logs || []));
           if (logs.length > 300) logs.splice(0, logs.length - 300);
         } catch (error) {
           detail = { id, name: token?.name || id, status: 'error', reason: error.message, stage: error.stage || 'preflight', retryEligible: error.retryEligible === true };
-          if (detail.stage === 'preflight') unavailable = unavailable || error.message;
+          if (detail.stage === 'preflight') unavailable ??= detail;
         }
         const metadata = session.metadata();
+        if (dailyTask) detail.timing = { taskMs: 0, rewardMs: 0, configMs: dailyConfig?.elapsedMs() ?? 0,
+          ...detail.timing, ...session.dailyMetrics() };
         Object.assign(detail, metadata, { stage: detail.stage || 'execution', retryEligible: detail.retryEligible === true && !metadata.submitted });
         if (metadata.unacknowledged && detail.status === 'ok') { detail.status = 'unverified'; detail.reason = '部分命令未等待响应，无法确认结果'; }
-        results.get(name).push(detail);
+        await record(name, detail);
       }
-    } finally { try { if (sessionUsed) session.close(); } finally { release(); } }
+    } finally {
+      try {
+        if (sessionUsed) session.close();
+      } catch (error) {
+        gameLogger.error(`[云端任务] 账号连接清理失败: ${id}, ${error.message}`);
+      } finally {
+        release();
+      }
+    }
   };
-  const pool = async names => {
-    const eligibleIds = ids.filter(id => !task.retrySelection || task.retrySelection.some(item => item.tokenId === id && names.includes(item.task)));
+  const runAccounts = async names => {
+    const remaining = ids.map(id => ({ id, tasks: names.filter(name => pending(id, name)) })).filter(account => account.tasks.length);
     let cursor = 0;
-    await Promise.all(Array.from({ length: Math.min(maxActive, eligibleIds.length) }, async () => {
-      while (cursor < eligibleIds.length) { const id = eligibleIds[cursor++]; await runAccount(id, names); }
-    }));
+    const workers = Array.from({ length: Math.min(accountConcurrency, remaining.length) }, async () => {
+      while (cursor < remaining.length) {
+        const { id, tasks } = remaining[cursor++];
+        await runAccount(id, tasks);
+      }
+    });
+    // A worker failure may leave its last checkpoint active. Wait for the other workers before finalizing the run.
+    const failed = (await Promise.allSettled(workers)).find(worker => worker.status === 'rejected');
+    if (failed) throw failed.reason;
   };
-  if (mode === 'account') await pool(selected);
-  else for (const name of selected) await pool([name]);
-  const list = selected.map(name => ({ task: name, accounts: accountSummary(results.get(name)), status: aggregateStatus(results.get(name)) }));
-  return { status: aggregateStatus(list), executionMode: mode, results: list, logs, totalLogs: logs.length };
+  if (mode === 'account') await runAccounts(selected);
+  else for (const name of selected) await runAccounts([name]);
+  const list = summarizeScheduledAccounts(task, entries);
+  return { status: aggregateStatus(list), executionMode: mode, accountConcurrency, results: list, logs, totalLogs: logs.length };
 }
 
 // Separated from transport construction so ordering and reporting can be tested without game connections.
@@ -359,7 +417,8 @@ export async function executeSelectedTasks(task, deps, modules) {
   return { status: aggregateStatus(results), results, logs, totalLogs: allLogs.length, logsTruncated: allLogs.length > MAX_LOGS };
 }
 
-import { DailyTaskRunner } from './dailyTaskRunner.js';
+import { DailyTaskRunner, needsDailyConfig } from './dailyTaskRunner.js';
+import { DAILY_REWARD_VERSION, prefetchDailyConfig } from './dailyRewards.js';
 
 /**
  * startBatch - 日常任务（使用完整的 DailyTaskRunner）
@@ -382,20 +441,20 @@ async function executeStartBatch(deps, modules) {
       const settings = await loadSettings(tokenId);
 
       const runner = new DailyTaskRunner(tokenStore, {
-        commandDelay: settings?.commandDelay || 500,
-        taskDelay: settings?.taskDelay || 500,
-      });
+        commandDelay: settings?.commandDelay ?? 500,
+        taskDelay: settings?.taskDelay ?? 500,
+      }, { ...deps.dailyRewardOptions, configLoad: deps.dailyConfig });
 
       const outcome = await runner.run(tokenId, {
         onLog: (entry) => addLog({ time: entry.time, message: `[${token.name}] ${entry.message}`, type: entry.type }),
         onProgress: () => {},
-      }, deps.dailyRetrySteps ? { ...settings, retryStepNames: deps.dailyRetrySteps } : settings);
+      }, deps.dailyRetrySteps ? { ...settings, retryStepNames: deps.dailyRetrySteps, retryRewardChecks: deps.dailyRetryRewardChecks } : settings);
 
-      details.push({ id: tokenId, name: token.name, ...outcome });
+      details.push({ id: tokenId, name: token.name, dailyRewardVersion: DAILY_REWARD_VERSION, ...outcome });
       addLog({ time: new Date().toLocaleTimeString(), message: `[${token.name}] 日常任务结束：${outcome.status}`, type: outcome.status === 'ok' ? 'success' : 'warning' });
     } catch (e) {
       addLog({ time: new Date().toLocaleTimeString(), message: `[${token.name}] 日常任务失败: ${e.message}`, type: 'error' });
-      details.push({ id: tokenId, name: token.name, status: 'error', reason: e.message });
+      details.push({ id: tokenId, name: token.name, status: 'error', reason: e.message, stage: e.stage || 'execution', retryEligible: e.retryEligible === true });
     } finally {
       tokenStore.closeWebSocketConnection(tokenId);
       releaseConnectionSlot();

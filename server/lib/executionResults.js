@@ -15,6 +15,19 @@ export function accountSummary(details) {
     failed: details.filter(a => a.status === 'error').length, status: aggregateStatus(details), details };
 }
 
+export const scheduledItemKey = (task, tokenId) => JSON.stringify([task, tokenId]);
+
+export function summarizeScheduledAccounts(task, entries, missingReason = '本轮未执行到此账号任务') {
+  const recorded = new Map(entries.map(({ task: name, account }) => [scheduledItemKey(name, account.id), account]));
+  const ids = [...new Set(task.tokenIds || [])];
+  return [...new Set(task.settings?.selectedTasks || [])].map(name => {
+    const details = ids.filter(id => !task.retrySelection || task.retrySelection.some(item => item.tokenId === id && item.task === name))
+      .map(id => recorded.get(scheduledItemKey(name, id)) || { id, name: id, status: 'error', reason: missingReason, stage: 'not_started', submitted: false, retryEligible: true });
+    const accounts = accountSummary(details);
+    return { task: name, accounts, status: accounts.status };
+  });
+}
+
 export function persistedResult(summary) {
   summary = summary && typeof summary === 'object' ? summary : { reason: '执行器未返回结果' };
   const candidate = summary.status || (Array.isArray(summary.results) ? aggregateStatus(summary.results) : 'unverified');

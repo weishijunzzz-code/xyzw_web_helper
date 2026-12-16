@@ -43,6 +43,8 @@
 (function() {
     'use strict';
 
+    const pcScriptTools = document.documentElement.hasAttribute('data-pc-script-tools');
+
     // ==================== 【极致模拟版 v2.3】Tampermonkey 运行时环境 ====================
     // 完整模拟 Tampermonkey/篡改猴 运行时环境，提供与真实油猴一样的 API 体验
     // 注意：由于浏览器安全限制，部分功能（如绝对跨域）需要服务器CORS支持
@@ -2204,30 +2206,20 @@
           this.rafId = null;
         }
         
-        const left = parseFloat(this.element.style.left) || 0;
-        const top = parseFloat(this.element.style.top) || 0;
-        
-        localStorage.setItem('scriptToolPosition', JSON.stringify({
-          left: left + 'px',
-          top: top + 'px'
-        }));
-        
-        const moveDistance = this.calculateMoveDistance();
+        const rect = this.element.getBoundingClientRect();
+        const moveDistance = Math.hypot(rect.left - this.startLeft, rect.top - this.startTop);
+        if (moveDistance >= this.moveThreshold) {
+          localStorage.setItem('scriptToolPosition', JSON.stringify({
+            left: `${rect.left}px`,
+            top: `${rect.top}px`
+          }));
+        }
         
         if (this.onDragCallback && this.onDragCallback.onEnd) {
           this.onDragCallback.onEnd(originalEvent, moveDistance);
         }
         
         this.hasMoved = false;
-      }
-      
-      calculateMoveDistance() {
-        const currentLeft = parseFloat(this.element.style.left) || 0;
-        const currentTop = parseFloat(this.element.style.top) || 0;
-        
-        const deltaX = Math.abs(currentLeft - this.startLeft);
-        const deltaY = Math.abs(currentTop - this.startTop);
-        return Math.sqrt(deltaX * deltaX + deltaY * deltaY);
       }
       
       destroy() {
@@ -2635,6 +2627,9 @@
         const toggleBtn = document.createElement('button');
         toggleBtn.id = 'script-tool-toggle';
         toggleBtn.className = 'script-tool-toggle';
+        toggleBtn.type = 'button';
+        toggleBtn.title = '本地脚本';
+        toggleBtn.setAttribute('aria-label', '本地脚本');
         toggleBtn.textContent = '❄️';
         document.body.appendChild(toggleBtn);
         
@@ -2736,7 +2731,10 @@
       }
       
       bindEvents() {
-        // 注意：点击事件由 DragManager 的 onEnd 回调处理，这里不再重复绑定
+        // 指针点击由拖拽结束事件处理。键盘激活按钮时没有指针事件。
+        document.getElementById('script-tool-toggle').addEventListener('click', (event) => {
+          if (event.detail === 0) this.togglePanel();
+        });
         
         document.getElementById('import-script-btn').addEventListener('click', () => {
           this.openFileSelect();
@@ -3026,6 +3024,7 @@
             if (importedCount + failedCount === totalFiles) {
               let message = `批量导入完成！`;
               message += `\n成功导入: ${importedCount} 个脚本`;
+              if (pcScriptTools && importedCount) message += '\n新导入的脚本已停用。';
               if (failedCount > 0) {
                 message += `\n导入失败: ${failedCount} 个脚本`;
               }
@@ -3206,7 +3205,7 @@
             author: metadata.author,
             fileName: fileName,
             code: code,
-            enabled: true,
+            enabled: !pcScriptTools,
             metadata: metadata,
             createdAt: new Date().toISOString(),
             iconHidden: false, // 默认不隐藏图标
@@ -3222,13 +3221,14 @@
           return { script: null, saveSuccess: false, error: e.message };
         }
         
-        // 运行脚本（用try-catch包裹，防止运行错误影响导入结果）
-        try {
-          this.runScript(script);
-          this.activeScripts.add(script.id);
-          console.log(`[importScript] 脚本已运行: ${script.name}`);
-        } catch (runError) {
-          console.error('[importScript] 运行脚本时出错:', runError);
+        if (script.enabled) {
+          try {
+            this.runScript(script);
+            this.activeScripts.add(script.id);
+            console.log(`[importScript] 脚本已运行: ${script.name}`);
+          } catch (runError) {
+            console.error('[importScript] 运行脚本时出错:', runError);
+          }
         }
         
         // 保存到存储（用try-catch包裹）
@@ -3286,8 +3286,20 @@
       toggleScript(scriptId) {
         const script = this.scripts.find(s => s.id === scriptId);
         if (!script) return;
-        
-        script.enabled = !script.enabled;
+
+        if (!script.enabled && pcScriptTools) {
+          this.showConfirm(`启用「${script.name}」？脚本可以访问此站点的数据，请只启用你信任的文件。`, () => {
+            this.setScriptEnabled(script, true);
+          });
+          return;
+        }
+        this.setScriptEnabled(script, !script.enabled);
+      }
+
+      setScriptEnabled(script, enabled) {
+        if (script.enabled === enabled) return;
+        const scriptId = script.id;
+        script.enabled = enabled;
         
         if (script.enabled) {
           if (this.activeScripts.has(scriptId)) {
@@ -3429,7 +3441,8 @@
         });
         
         // 4. 额外扫描：查找可能未被标记但是脚本名称匹配的元素
-        const namedElements = document.querySelectorAll(`[data-hjm-owner-name="${script.name}"]`);
+        const namedElements = Array.from(document.querySelectorAll('[data-hjm-owner-name]'))
+          .filter(element => element.getAttribute('data-hjm-owner-name') === script.name);
         if (namedElements.length > 0) {
           console.log(`[停止脚本] 发现 ${namedElements.length} 个名称匹配的元素`);
           namedElements.forEach(el => {
@@ -3481,20 +3494,23 @@
           scriptItem.innerHTML = `
             <div class="script-info">
               <div class="script-header">
-                <div class="script-name">${script.name}</div>
+                <div class="script-name"></div>
                 <div class="script-controls">
-                  <button class="script-icon-toggle ${script.iconHidden ? 'hidden' : ''}" data-id="${script.id}" title="${script.iconHidden ? '点击显示图标' : '点击隐藏图标'}">
+                  <button class="script-icon-toggle ${script.iconHidden ? 'hidden' : ''}" title="${script.iconHidden ? '点击显示图标' : '点击隐藏图标'}">
                     ${script.iconHidden ? '显现' : '隐藏'}
                   </button>
-                  <button class="script-toggle ${script.enabled ? '' : 'off'}" data-id="${script.id}">
+                  <button class="script-toggle ${script.enabled ? '' : 'off'}">
                     ${script.enabled ? '运行中' : '已停止'}
                   </button>
-                  <button class="script-delete" data-id="${script.id}">删除</button>
+                  <button class="script-delete">删除</button>
                 </div>
               </div>
-              <div class="script-description">${script.description || '无描述'}</div>
+              <div class="script-description"></div>
             </div>
           `;
+          scriptItem.querySelector('.script-name').textContent = script.name;
+          scriptItem.querySelector('.script-description').textContent = script.description || '无描述';
+          scriptItem.querySelectorAll('button').forEach(button => { button.dataset.id = script.id; });
           
           scriptItem.querySelector('.script-icon-toggle').addEventListener('click', (e) => {
             e.stopPropagation(); // 防止事件冒泡

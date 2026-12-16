@@ -6,6 +6,8 @@
 
 <script setup>
 import PushingLevels from '@/views/PushingLevels.vue'
+
+defineOptions({ name: 'MobilePushingLevels' })
 </script>
 
 <style scoped>

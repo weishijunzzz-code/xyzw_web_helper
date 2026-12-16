@@ -48,15 +48,21 @@ function generateRandomSeed(lastLoginTime) {
   return seed >>> 0;
 }
 
+function connectionFor(manager, tokenId, userId) {
+  const connection = manager.connections.get(tokenId);
+  return userId === undefined || connection?.userId === userId ? connection : undefined;
+}
+
 export class GameManager {
   constructor(db, pushService) {
     this.db = db;
     this.push = pushService;
     this.connections = new Map();
     this.gameData = new Map();
+    this.gameDataOwners = new Map();
     this.g_utils = null;
     this.ready = false;
-    this.onDisconnectHook = null; // 断线钩子(强制在线服务注册)：(tokenId, evt) => void
+    this.onDisconnectHook = null;
   }
 
   async init() {
@@ -65,10 +71,13 @@ export class GameManager {
     tokenLogger.info('GameManager 初始化完成');
   }
 
-  getConnectionStatus(tokenId) {
-    const conn = this.connections.get(tokenId);
-    if (!conn) return 'disconnected';
-    return conn.status;
+  getConnectionStatus(tokenId, userId) {
+    return connectionFor(this, tokenId, userId)?.status ?? 'disconnected';
+  }
+
+  getGameData(tokenId, userId) {
+    if (userId !== undefined && this.gameDataOwners.get(tokenId) !== userId) return null;
+    return this.gameData.get(tokenId) ?? null;
   }
 
   getAllStatus(userId) {
@@ -77,22 +86,22 @@ export class GameManager {
       id: t.id,
       name: t.name,
       avatar: t.avatar,
-      status: this.getConnectionStatus(t.id),
-      gameData: this.gameData.get(t.id) || null,
+      status: this.getConnectionStatus(t.id, userId),
+      gameData: this.getGameData(t.id, userId),
     }));
   }
 
-  async connect(tokenId, userId) {
-    const token = userId ? this.db.getToken(tokenId, userId) : this.db.getToken(tokenId, '');
+  async connect(tokenId, userId = '', { commandPacer } = {}) {
+    const token = this.db.getToken(tokenId, userId);
     if (!token) throw new Error(`Token not found: ${tokenId}`);
 
-    if (this.connections.has(tokenId)) {
-      const existing = this.connections.get(tokenId);
-      if (existing.status === 'connected' || existing.status === 'connecting') {
-        return;
-      }
-      this.disconnect(tokenId);
-    }
+    const reuseConnection = () => {
+      const existing = connectionFor(this, tokenId, userId);
+      if (existing?.status !== 'connected' && existing?.status !== 'connecting') return false;
+      if (commandPacer) this.setScheduledCommandPacer(tokenId, commandPacer, userId);
+      return true;
+    };
+    if (reuseConnection()) return;
 
     const parseResult = this._parseBase64Token(token.token);
     let actualToken = parseResult.success ? parseResult.data.actualToken : token.token;
@@ -100,11 +109,11 @@ export class GameManager {
     // bin 数据就是游戏连接凭证（root credential）：持有有效 BIN 即可在服务端
     // 独立换出新 token，无需浏览器参与。覆盖面与浏览器 attemptTokenRefresh 一致。
     if (['bin', 'wxQrcode', 'mobile'].includes(token.importMethod)) {
-      const binData = this.db.getBinData(tokenId, userId || '');
+      const binData = this.db.getBinData(tokenId, userId);
       if (binData) {
         try {
           actualToken = await this._transformBinToken(binData);
-          this.db.updateToken(tokenId, { token: actualToken }, userId || '');
+          if (!this.db.updateToken(tokenId, { token: actualToken }, userId)) throw new Error(`Token not found: ${tokenId}`);
           wsLogger.info(`Bin token 刷新成功: ${token.name}`);
         } catch (e) {
           wsLogger.error(`Bin token 刷新失败: ${token.name}: ${e.message}`);
@@ -114,6 +123,9 @@ export class GameManager {
         wsLogger.warn(`未找到 bin 数据: ${token.name}, 使用已有 token`);
       }
     }
+    if (reuseConnection()) return;
+    const previousConnection = this.connections.get(tokenId);
+    if (previousConnection) this.disconnect(tokenId, previousConnection.userId);
 
     const wsUrl = token.wsUrl || `wss://xxz-xyzw.hortorgames.com/agent?p=${encodeURIComponent(actualToken)}&e=x&lang=chinese`;
 
@@ -121,6 +133,7 @@ export class GameManager {
       url: wsUrl,
       utils: this.g_utils,
       heartbeatMs: 5000,
+      commandPacer,
     });
 
     const registry = registerDefaultCommands(new CommandRegistry(this.g_utils, "x"));
@@ -130,7 +143,7 @@ export class GameManager {
       client,
       status: 'connecting',
       tokenId,
-      userId: userId || '',
+      userId,
       actualToken,
       connectedAt: null,
       randomSeedSynced: false,
@@ -138,7 +151,8 @@ export class GameManager {
     };
     this.connections.set(tokenId, connState);
 
-    if (!this.gameData.has(tokenId)) {
+    if (!this.getGameData(tokenId, userId)) {
+      this.gameDataOwners.set(tokenId, userId);
       this.gameData.set(tokenId, {
         roleInfo: null,
         legionInfo: null,
@@ -154,42 +168,47 @@ export class GameManager {
     this.push.connectionStatus(tokenId, 'connecting');
 
     client.onConnect = () => {
+      if (this.connections.get(tokenId) !== connState) return;
       connState.status = 'connected';
       connState.connectedAt = new Date().toISOString();
       wsLogger.info(`已连接: ${token.name} [${tokenId}]`);
       this.push.connectionStatus(tokenId, 'connected');
-      try { client.send("role_getroleinfo"); } catch {}
+      if (!client.commandPacer) {
+        try { client.send("role_getroleinfo"); } catch {}
+      }
     };
 
     client.onDisconnect = (evt) => {
+      if (this.connections.get(tokenId) !== connState) return;
       connState.status = 'disconnected';
       wsLogger.info(`已断开: ${token.name} [${tokenId}] ${evt.code}`);
       this.push.connectionStatus(tokenId, 'disconnected', { code: evt.code, reason: evt.reason });
       if (typeof this.onDisconnectHook === 'function') {
-        try { this.onDisconnectHook(tokenId, evt); } catch {}
+        try { this.onDisconnectHook(tokenId, evt, userId); } catch {}
       }
     };
 
     client.onError = (error) => {
+      if (this.connections.get(tokenId) !== connState) return;
       connState.status = 'error';
       wsLogger.error(`连接错误: ${token.name} [${tokenId}]`, error.message);
       this.push.connectionStatus(tokenId, 'error', { error: error.message });
     };
 
     client.setMessageListener((message) => {
-      this._handleGameMessage(tokenId, message, client);
+      if (this.connections.get(tokenId) === connState) this._handleGameMessage(tokenId, message, client);
     });
 
     client.init();
     return connState;
   }
 
-  disconnect(tokenId) {
+  disconnect(tokenId, userId) {
     const conn = this.connections.get(tokenId);
-    if (conn?.client) {
-      conn.client.disconnect();
-    }
+    if (conn && userId !== undefined && conn.userId !== userId) return;
+    if (!conn && userId !== undefined && !this.db.getToken(tokenId, userId)) return;
     this.connections.delete(tokenId);
+    conn?.client?.disconnect();
     this.push.connectionStatus(tokenId, 'disconnected');
   }
 
@@ -199,19 +218,36 @@ export class GameManager {
     }
   }
 
-  sendMessage(tokenId, cmd, params = {}) {
-    const conn = this.connections.get(tokenId);
+  setScheduledCommandPacer(tokenId, pacer, userId) {
+    connectionFor(this, tokenId, userId)?.client?.setScheduledCommandPacer?.(pacer);
+  }
+
+  scopedSendOptions(tokenId, conn, options) {
+    if (options.userId === undefined) return options;
+    return { ...options, validateBeforeSend: () => {
+      if (this.connections.get(tokenId) !== conn || !this.db.getToken(tokenId, options.userId)) {
+        throw Object.assign(new Error('账号连接或归属已变更，未发送命令'), { requestSent: false });
+      }
+      options.validateBeforeSend?.();
+    } };
+  }
+
+  sendMessage(tokenId, cmd, params = {}, options = {}) {
+    const conn = connectionFor(this, tokenId, options.userId);
     if (!conn || conn.status !== 'connected') {
-      throw new Error(`未连接: ${tokenId}`);
+      throw Object.assign(new Error(`未连接: ${tokenId}`), { requestSent: false });
     }
-    return conn.client.send(cmd, params);
+    const sendOptions = this.scopedSendOptions(tokenId, conn, options);
+    if (options.waitForSend && conn.client.commandPacer) return conn.client.sendQueued(cmd, params, sendOptions);
+    return conn.client.send(cmd, params, sendOptions);
   }
 
   async sendMessageWithPromise(tokenId, cmd, params = {}, timeout = 5000, options = {}) {
-    const conn = this.connections.get(tokenId);
+    const conn = connectionFor(this, tokenId, options.userId);
     if (!conn || conn.status !== 'connected') {
-      return Promise.reject(new Error(`未连接: ${tokenId}`));
+      return Promise.reject(Object.assign(new Error(`未连接: ${tokenId}`), { requestSent: false }));
     }
+    const sendOptions = this.scopedSendOptions(tokenId, conn, options);
 
     const battleCommands = ["fight_startareaarena", "fight_startpvp", "fight_starttower", "fight_startboss", "fight_startlegionboss", "fight_startdungeon"];
     if (battleCommands.includes(cmd)) {
@@ -220,7 +256,7 @@ export class GameManager {
         params = { battleVersion: gd.battleVersion, ...params };
       } else {
         try {
-          const levelResp = await conn.client.sendWithPromise("fight_startlevel", {}, 8000);
+          const levelResp = await conn.client.sendWithPromise("fight_startlevel", {}, 8000, sendOptions);
           const ver = levelResp?.battleData?.version;
           if (ver && gd) {
             gd.battleVersion = ver;
@@ -232,28 +268,22 @@ export class GameManager {
     }
 
     try {
-      const resp = await conn.client.sendWithPromise(cmd, params, timeout);
+      const resp = await conn.client.sendWithPromise(cmd, params, timeout, sendOptions);
       protoCapture(tokenId, cmd, params, resp);
       return resp;
     } catch (e) {
       protoCapture(tokenId, cmd, params, undefined, e);
       // 超时后尝试断开重连再重试一次
-      if (options.retry !== false && isReadOnlyCommand(cmd) && e.message && e.message.includes('超时')) {
+      const owner = options.userId ?? conn.userId;
+      if (!conn.client.commandPacer && options.retry !== false && isReadOnlyCommand(cmd) && e.message?.includes('超时') &&
+        owner !== undefined && this.connections.get(tokenId) === conn && this.db.getToken(tokenId, owner)) {
         gameLogger.warn(`命令超时，尝试重连重试: ${cmd} [${tokenId}]`);
         try {
-          this.disconnect(tokenId);
+          this.disconnect(tokenId, owner);
           await new Promise(r => setTimeout(r, 2000));
-          // 从 connections 中找到 userId
-          const token = this.db.getTokenById ? this.db.getTokenById(tokenId) : null;
-          if (token) {
-            const connected = await this.connectWithRetry(tokenId, token.user_id || '', 2);
-            if (connected) {
-              await new Promise(r => setTimeout(r, 2000));
-              const retryConn = this.connections.get(tokenId);
-              if (retryConn?.client) {
-                return await retryConn.client.sendWithPromise(cmd, params, timeout);
-              }
-            }
+          if (await this.connectWithRetry(tokenId, owner, 2)) {
+            await new Promise(r => setTimeout(r, 2000));
+            return await this.sendMessageWithPromise(tokenId, cmd, params, timeout, { ...options, userId: owner, retry: false });
           }
         } catch (retryErr) {
           gameLogger.warn(`重连重试失败: ${cmd} [${tokenId}]: ${retryErr.message}`);
@@ -385,6 +415,8 @@ export class GameManager {
         params: { _seq: 1 },
         headers: { 'Content-Type': 'application/octet-stream' },
         responseType: 'arraybuffer',
+        timeout: 15000,
+        signal: AbortSignal.timeout(15000),
       }
     );
     const msg = this.g_utils.parse(Buffer.from(res.data));
@@ -397,23 +429,19 @@ export class GameManager {
 
   // === 以下为批量任务系统需要的补全方法 ===
 
-  getWebSocketStatus(tokenId) {
-    const conn = this.connections.get(tokenId);
-    if (!conn) return 'disconnected';
-    return conn.status;
+  getWebSocketStatus(tokenId, userId) {
+    return this.getConnectionStatus(tokenId, userId);
   }
 
-  setBattleVersion(tokenId, version) {
-    const gd = this.gameData.get(tokenId);
+  setBattleVersion(tokenId, version, userId) {
+    const gd = this.getGameData(tokenId, userId);
     if (gd) gd.battleVersion = version;
   }
 
-  async sendGetRoleInfo(tokenId) {
-    const conn = this.connections.get(tokenId);
-    if (!conn || conn.status !== 'connected') return null;
+  async sendGetRoleInfo(tokenId, userId) {
+    if (this.getConnectionStatus(tokenId, userId) !== 'connected') return null;
     try {
-      const resp = await conn.client.sendWithPromise('role_getroleinfo', {}, 10000);
-      return resp;
+      return await this.sendMessageWithPromise(tokenId, 'role_getroleinfo', {}, 10000, { userId, retry: false });
     } catch (e) {
       gameLogger.warn(`获取角色信息失败 [${tokenId}]: ${e.message}`);
       return null;
@@ -421,9 +449,8 @@ export class GameManager {
   }
 
   /** 获取当前连接使用的实际登录 token（盐场连接 URL 需要） */
-  getActualToken(tokenId) {
-    const conn = this.connections.get(tokenId);
-    return conn?.actualToken || null;
+  getActualToken(tokenId, userId) {
+    return connectionFor(this, tokenId, userId)?.actualToken || null;
   }
 
   /** 获取 g_utils（盐场客户端 BON 编解码需要） */
@@ -435,31 +462,33 @@ export class GameManager {
     return this.connect(tokenId, userId);
   }
 
-  closeWebSocketConnection(tokenId) {
-    this.disconnect(tokenId);
+  closeWebSocketConnection(tokenId, userId) {
+    this.disconnect(tokenId, userId);
   }
 
-  async connectWithRetry(tokenId, userId, maxRetries = 5) {
+  async connectWithRetry(tokenId, userId = '', maxRetries = 5) {
     for (let i = 0; i < maxRetries; i++) {
       try {
+        if (!this.db.getToken(tokenId, userId)) return false;
         // 重试前刷新可自动续期的凭证（对齐批量页"失败→刷新数据→重试"的自愈链）：
         // bin/wxQrcode/mobile 账号在 connect 内部已用 BIN 快照重新认证；
         // url 导入账号在重连时重新拉取 sourceUrl。失败不阻塞重试流程。
         if (i > 0) {
           await this._refreshCredentials(tokenId, userId);
+          if (!this.db.getToken(tokenId, userId)) return false;
         }
         // 先确保旧连接断开
-        this.disconnect(tokenId);
+        this.disconnect(tokenId, userId);
         await new Promise(r => setTimeout(r, 500));
 
         await this.connect(tokenId, userId);
         // 等待连接建立
         const start = Date.now();
         while (Date.now() - start < 30000) {
-          if (this.getWebSocketStatus(tokenId) === 'connected') return true;
+          if (this.getWebSocketStatus(tokenId, userId) === 'connected') return true;
           await new Promise(r => setTimeout(r, 500));
         }
-        this.disconnect(tokenId);
+        this.disconnect(tokenId, userId);
       } catch (e) {
         gameLogger.warn(`连接重试 ${i + 1}/${maxRetries} [${tokenId}]: ${e.message}`);
       }
@@ -505,11 +534,11 @@ export class GameManager {
     if (!isReadOnlyCommand(cmd)) maxRetries = 0;
     for (let i = 0; i <= maxRetries; i++) {
       try {
-        return await this.sendMessageWithPromise(tokenId, cmd, params, timeout);
+        return await this.sendMessageWithPromise(tokenId, cmd, params, timeout, { userId, retry: false });
       } catch (e) {
         if (i < maxRetries && (e.message.includes('超时') || e.message.includes('timeout') || e.message.includes('未连接'))) {
           gameLogger.warn(`命令超时，重连重试 ${i + 1}/${maxRetries} [${tokenId}]: ${cmd}`);
-          this.disconnect(tokenId);
+          this.disconnect(tokenId, userId);
           await new Promise(r => setTimeout(r, 2000));
           const reconnected = await this.connectWithRetry(tokenId, userId, 2);
           if (!reconnected) throw new Error(`重连失败: ${tokenId}`);

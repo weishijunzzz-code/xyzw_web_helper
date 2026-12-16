@@ -1,5 +1,8 @@
-import { runDailyFreeArena } from "../../src/utils/dailyArena.js";
+import { getDailyFreeArenaRemaining, runDailyFreeArena } from "../../src/utils/dailyArena.js";
+import { getDailyTaskStates } from '../../src/utils/dailyTaskState.js';
+import { gameErrorCode, isRateLimited, isReadOnlyCommand, SCHEDULED_COMMAND_INTERVAL_MS } from './accountSessions.js';
 import { aggregateStatus } from './executionResults.js';
+import { DAILY_REWARD_CHECK, isDailyRewardSelectionStep, prefetchDailyConfig, reconcileDailyRewards } from './dailyRewards.js';
 /**
  * 后端版 DailyTaskRunner - 完整搬运前端 dailyTaskRunner.js
  */
@@ -15,11 +18,27 @@ const getTodayBossId = () => {
   const DAY_BOSS_MAP = [9904, 9905, 9901, 9902, 9903, 9904, 9905];
   return DAY_BOSS_MAP[new Date().getDay()];
 };
+const getRole = response => response?.role || response?.body?.role || response?.data?.role;
+const DAY_MS = 86400000;
+const gameDate = () => Math.floor((Date.now() + 8 * 3600000) / DAY_MS);
+const optionalTaskOutcomes = new Map([
+  ['collection_claimfreereward:12000116', '今日已领取免费奖励'],
+  ['genie_buysweep:3300050', '免费扫荡券已达今日上限'],
+  ['activity_recyclewarorderrewardclaim:3500020', '没有可领取的通行证奖励'],
+  ['dungeon_selecthero:2600040', '已经选择过上阵咸将'],
+]);
+const goldSteps = ['免费点金 1/3', '免费点金 2/3', '免费点金 3/3'];
+const sweepTicketSteps = ['领取免费扫荡卷 1/3', '领取免费扫荡卷 2/3', '领取免费扫荡卷 3/3'];
+const progressSteps = new Set(['分享一次游戏', '赠送好友金币', '免费招募', '付费招募', '领取挂机奖励', '开启木质宝箱', '领取盐罐奖励', '黑市购买1次物品', ...goldSteps]);
+const formationSteps = new Set(['竞技场免费战斗', '军团BOSS阵容检查', '每日BOSS阵容检查', '阵容还原']);
+const usesDailyProgress = selection => !selection || selection.some(name => progressSteps.has(name));
+export const needsDailyConfig = selection => usesDailyProgress(selection) || selection.some(isDailyRewardSelectionStep);
 
 export class DailyTaskRunner {
-  constructor(tokenStore, delaySettings = null) {
+  constructor(tokenStore, delaySettings = null, rewardOptions = {}) {
     this.tokenStore = tokenStore;
     this.delaySettings = delaySettings || { commandDelay: 500, taskDelay: 500 };
+    this.rewardOptions = rewardOptions;
   }
 
   log(message, type = "info") {
@@ -29,15 +48,64 @@ export class DailyTaskRunner {
     }
   }
 
-  async executeGameCommand(tokenId, cmd, params = {}, description = "", timeout = 8000) {
+  checkGameDate() {
+    const expired = this.gameDayEndsAt ? Date.now() >= this.gameDayEndsAt : this.gameDate !== gameDate();
+    if (expired) {
+      throw Object.assign(new Error('游戏日已重置，已停止本轮写操作'), { dailyReset: true, requestSent: false });
+    }
+  }
+
+  async readRewardRole(tokenId, options) {
+    this.checkGameDate();
+    const role = getRole(await this.tokenStore.sendGetRoleInfo(tokenId, options));
+    this.checkGameDate();
+    const day = role?.dailyTask?.dailyTime;
+    if (!Number.isFinite(day) || day <= 0 || !Number.isFinite(this.dailyTime) || this.dailyTime <= 0) {
+      throw new Error('无法核对游戏日，已停止领奖');
+    }
+    if (day !== this.dailyTime) {
+      throw Object.assign(new Error('游戏日已重置，已停止本轮写操作'), { dailyReset: true, requestSent: false });
+    }
+    return role;
+  }
+
+  async waitForNextCommand(ms) {
+    const duration = Number(ms);
+    if (duration <= 0 || !Number.isFinite(duration)) return;
+    if (this.tokenStore.deferDailyCommand && duration <= SCHEDULED_COMMAND_INTERVAL_MS) this.tokenStore.deferDailyCommand(duration);
+    else await new Promise(resolve => setTimeout(resolve, duration));
+  }
+
+  rememberFormation(response) {
+    const id = response?.presetTeamInfo?.useTeamId;
+    const revision = this.tokenStore.connectionRevision?.();
+    this.formation = revision != null && id != null ? { id, revision } : null;
+    return id;
+  }
+
+  async executeGameCommand(tokenId, cmd, params = {}, description = "", timeout = 8000, validateRetry) {
     try {
       if (description) this.log(`执行: ${description}`);
       this.stepCommands = (this.stepCommands || 0) + 1;
-      const result = await this.tokenStore.sendMessageWithPromise(tokenId, cmd, params, timeout);
-      await new Promise(r => setTimeout(r, this.delaySettings.commandDelay));
+      const validateBeforeSend = isReadOnlyCommand(cmd) ? undefined : () => this.checkGameDate();
+      validateBeforeSend?.();
+      const result = await this.tokenStore.sendMessageWithPromise(tokenId, cmd, params, timeout, {
+        validateBeforeSend,
+        beforeRateLimitRetry: async () => {
+          this.log(`${description || cmd}被服务器限频，等待后核对每日状态`, 'warning');
+          if (validateRetry) await validateRetry();
+          else await this.readRewardRole(tokenId);
+        },
+      });
+      await this.waitForNextCommand(this.delaySettings.commandDelay);
       if (description) this.log(`${description} - 成功`, "success");
       return result;
     } catch (error) {
+      const skipReason = optionalTaskOutcomes.get(`${cmd}:${gameErrorCode(error)}`);
+      if (skipReason) {
+        error.dailySkipReason = skipReason;
+        throw error;
+      }
       if (description) this.log(`${description} - 失败: ${error.message}`, "error");
       throw error;
     }
@@ -46,21 +114,25 @@ export class DailyTaskRunner {
   async switchToFormationIfNeeded(tokenId, targetFormation, formationName) {
     try {
       this.log(`检查${formationName}配置...`);
-      const teamInfo = await this.executeGameCommand(tokenId, "presetteam_getinfo", {}, "获取阵容信息");
-      const currentFormation = teamInfo?.presetTeamInfo?.useTeamId;
+      const currentFormation = this.formation && this.formation.revision === this.tokenStore.connectionRevision?.()
+        ? this.formation.id
+        : this.rememberFormation(await this.executeGameCommand(tokenId, "presetteam_getinfo", {}, "获取阵容信息"));
       this.log(`当前阵容: ${currentFormation}`);
-      if (currentFormation === targetFormation) {
+      if (currentFormation != null && String(currentFormation) === String(targetFormation)) {
         this.log(`当前已是${formationName}${targetFormation}，无需切换`, "success");
         return false;
       }
       this.log(`当前阵容: ${currentFormation}, 目标阵容: ${targetFormation}，开始切换...`);
-      await this.executeGameCommand(tokenId, "presetteam_saveteam", { teamId: targetFormation }, `切换到${formationName}${targetFormation}`);
+      this.formation = null;
+      this.rememberFormation(await this.executeGameCommand(tokenId, "presetteam_saveteam", { teamId: targetFormation }, `切换到${formationName}${targetFormation}`));
       this.log(`成功切换到${formationName}${targetFormation}`, "success");
       return true;
     } catch (error) {
+      if (error.dailyReset || isRateLimited(error)) throw error;
       this.log(`阵容检查失败，尝试强制切换: ${error.message}`, "warning");
       try {
-        await this.executeGameCommand(tokenId, "presetteam_saveteam", { teamId: targetFormation }, `强制切换到${formationName}${targetFormation}`);
+        this.formation = null;
+        this.rememberFormation(await this.executeGameCommand(tokenId, "presetteam_saveteam", { teamId: targetFormation }, `强制切换到${formationName}${targetFormation}`));
         return true;
       } catch (fallbackError) {
         this.log(`强制切换也失败: ${fallbackError.message}`, "error");
@@ -72,6 +144,36 @@ export class DailyTaskRunner {
   async run(tokenId, callbacks = {}, customSettings = null) {
     this.callbacks = callbacks;
     this.stepErrors = [];
+    this.gameDate = gameDate();
+    this.gameDayEndsAt = null;
+    this.formation = null;
+    const clock = this.tokenStore.dailyClock || (() => performance.now());
+    const workedMs = () => clock() - (this.tokenStore.dailyMetrics?.().connectionMs ?? 0);
+    const startedAt = workedMs();
+    const selection = customSettings?.retryStepNames;
+    const rewardSelection = selection?.filter(isDailyRewardSelectionStep);
+    const runRewards = !rewardSelection || rewardSelection.length > 0;
+    const configLoad = this.rewardOptions.configLoad ?? (needsDailyConfig(selection)
+      ? prefetchDailyConfig({ loadConfig: this.rewardOptions.loadConfig, clock }) : undefined);
+    const measuredSteps = [];
+    let measuring = false;
+    const measure = async (name, execute) => {
+      if (measuring) return execute();
+      measuring = true;
+      const before = this.tokenStore.dailyMetrics?.();
+      const start = clock();
+      let reason;
+      try { return await execute(); }
+      catch (error) { reason = error.dailySkipReason || error.message; throw error; }
+      finally {
+        const after = this.tokenStore.dailyMetrics?.();
+        measuredSteps.push({ name, durationMs: Math.round(clock() - start),
+          rateLimitCount: (after?.rateLimitCount ?? 0) - (before?.rateLimitCount ?? 0),
+          requestTimeoutCount: (after?.requestTimeoutCount ?? 0) - (before?.requestTimeoutCount ?? 0),
+          reason });
+        measuring = false;
+      }
+    };
     const settings = customSettings || {
       arenaFormation: 1, bossFormation: 1, bossTimes: 2,
       claimBottle: true, payRecruit: true, openBox: true,
@@ -81,10 +183,13 @@ export class DailyTaskRunner {
     this.log("正在获取角色信息...");
     let roleInfoResp;
     try {
-      roleInfoResp = await this.tokenStore.sendGetRoleInfo(tokenId);
+      roleInfoResp = this.tokenStore.readInitialDailyRole
+        ? await this.tokenStore.readInitialDailyRole()
+        : await this.tokenStore.sendGetRoleInfo(tokenId);
       if (!roleInfoResp) throw new Error("返回为空");
       this.log("角色信息获取成功", "success");
     } catch (error) {
+      if (this.tokenStore.readInitialDailyRole) throw error;
       this.log(`获取角色信息失败，尝试重连: ${error.message}`, "warning");
       try {
         this.tokenStore.closeWebSocketConnection(tokenId);
@@ -100,28 +205,49 @@ export class DailyTaskRunner {
       }
     }
 
-    const roleData = roleInfoResp?.role || roleInfoResp?.body?.role || roleInfoResp?.data?.role;
+    const roleData = getRole(roleInfoResp);
     if (!roleData) {
       this.log(`角色数据解析失败，原始数据keys: ${Object.keys(roleInfoResp || {}).join(',')}`, "error");
       throw new Error("角色数据不存在");
     }
+    this.dailyTime = roleData.dailyTask?.dailyTime;
+    const cycleStart = this.dailyTime * 1000;
+    const now = Date.now();
+    if (cycleStart > 0 && cycleStart <= now && now - cycleStart < DAY_MS) this.gameDayEndsAt = cycleStart + DAY_MS;
 
     this.log("开始执行每日任务补差");
 
+    let arenaUsedUp = false;
+    if (settings.arenaEnable && (!selection || selection.includes('竞技场免费战斗'))) {
+      try { arenaUsedUp = getDailyFreeArenaRemaining(roleData) === 0; }
+      catch { /* Missing counters require a fresh arena precheck. */ }
+    }
     let originalFormation = null;
-    try {
-      this.log("读取当前阵容信息...");
-      const teamInfo = await this.executeGameCommand(tokenId, "presetteam_getinfo", {}, "获取当前阵容信息");
-      originalFormation = teamInfo?.presetTeamInfo?.useTeamId;
-      this.log(`当前阵容: ${originalFormation}`);
-    } catch (error) {
-      this.log(`读取当前阵容失败: ${error.message}`, "warning");
+    if (!selection || selection.some(name => formationSteps.has(name) && (name !== '竞技场免费战斗' || !arenaUsedUp))) {
+      try {
+        this.log("读取当前阵容信息...");
+        const teamInfo = await measure('获取当前阵容信息', () => this.executeGameCommand(tokenId, "presetteam_getinfo", {}, "获取当前阵容信息"));
+        originalFormation = this.rememberFormation(teamInfo);
+        this.log(`当前阵容: ${originalFormation}`);
+      } catch (error) {
+        this.log(`读取当前阵容失败: ${error.message}`, "warning");
+      }
     }
 
     const completedTasks = roleData.dailyTask?.complete ?? {};
-    const isTaskCompleted = (taskId) => completedTasks[taskId] === -1;
+    let progress;
+    if (usesDailyProgress(selection)) {
+      const config = await configLoad?.forProgress();
+      if (config) {
+        try { progress = new Map(getDailyTaskStates(roleData, config).map(state => [state.condition, state])); }
+        catch (error) { this.log(`沿用原有日常判断：${error.message}`, 'warning'); }
+      }
+    }
+    const isTaskCompleted = condition => completedTasks[condition] === -1 || progress?.get(condition)?.remaining === 0;
     const statistics = roleData.statistics ?? {};
     const statisticsTime = roleData.statisticsTime ?? {};
+    const doneThisGameDay = stamp => Number.isFinite(this.dailyTime) && this.dailyTime > 0 &&
+      Number.isFinite(stamp) && stamp >= this.dailyTime && stamp < this.dailyTime + DAY_MS / 1000;
 
     const taskList = [];
 
@@ -133,18 +259,28 @@ export class DailyTaskRunner {
       taskList.push({ name: "赠送好友金币", execute: () => this.executeGameCommand(tokenId, "friend_batch", {}, "赠送好友金币") });
     }
     if (!isTaskCompleted(4)) {
-      taskList.push({ name: "免费招募", execute: () => this.executeGameCommand(tokenId, "hero_recruit", { recruitType: 3, recruitNumber: 1 }, "免费招募") });
-      if (settings.payRecruit) {
-        taskList.push({ name: "付费招募", execute: () => this.executeGameCommand(tokenId, "hero_recruit", { recruitType: 1, recruitNumber: 1 }, "付费招募") });
+      const remaining = progress?.get(4)?.remaining;
+      const freeUsed = [statisticsTime['recruit:one:free'], statistics['recruit:one:free']].some(stamp => Number(stamp) >= this.dailyTime);
+      const freeAvailable = remaining == null || !freeUsed;
+      if (freeAvailable) {
+        taskList.push({ name: "免费招募", execute: () => this.executeGameCommand(tokenId, "hero_recruit", { recruitType: 3, recruitNumber: 1 }, "免费招募") });
+      }
+      const paidRecruit = remaining == null ? 1 : remaining - (freeAvailable ? 1 : 0);
+      if (settings.payRecruit && paidRecruit > 0) {
+        taskList.push({ name: "付费招募", execute: () => this.executeGameCommand(tokenId, "hero_recruit", { recruitType: 1, recruitNumber: paidRecruit }, "付费招募") });
       }
     }
-    if (!isTaskCompleted(6) && isTodayAvailable(statisticsTime["buy:gold"])) {
-      for (let i = 0; i < 3; i++) {
-        taskList.push({ name: `免费点金 ${i + 1}/3`, execute: () => this.executeGameCommand(tokenId, "system_buygold", { buyNum: 1 }, `免费点金 ${i + 1}`) });
+    const goldRemaining = progress?.get(6)?.remaining;
+    if (!isTaskCompleted(6) && (goldRemaining != null || isTodayAvailable(statisticsTime["buy:gold"]))) {
+      const candidates = selection ? goldSteps.filter(name => selection.includes(name)) : goldSteps;
+      for (const name of candidates.slice(0, goldRemaining ?? goldSteps.length)) {
+        taskList.push({ name, execute: () => this.executeGameCommand(tokenId, "system_buygold", { buyNum: 1 }, name) });
       }
     }
     if (!isTaskCompleted(5) && settings.claimHangUp) {
       taskList.push({ name: "领取挂机奖励", execute: () => this.executeGameCommand(tokenId, "system_claimhangupreward", {}, "领取挂机奖励") });
+    }
+    if (completedTasks[5] !== -1 && settings.claimHangUp) {
       for (let i = 0; i < 4; i++) {
         taskList.push({ name: `挂机加钟 ${i + 1}/4`, execute: () => this.executeGameCommand(tokenId, "system_mysharecallback", { isSkipShareCard: true, type: 2 }, `挂机加钟 ${i + 1}`) });
       }
@@ -167,6 +303,10 @@ export class DailyTaskRunner {
           const hour = new Date(Date.now() + 8 * 3600000).getUTCHours();
           if (!settings.ignoreTimeCheck && (hour < 6 || hour >= 22)) {
             this.log("竞技场未开放，跳过免费战斗", "info");
+            return;
+          }
+          if (arenaUsedUp) {
+            this.log("游戏已确认今日竞技场免费次数已用完", "info");
             return;
           }
           const confirmed = await runDailyFreeArena({
@@ -204,22 +344,39 @@ export class DailyTaskRunner {
 
     // 4. 固定奖励
     const fixedRewards = [
-      { name: "福利签到", cmd: "system_signinreward" },
-      { name: "俱乐部", cmd: "legion_signin" },
+      { name: "福利签到", cmd: "system_signinreward", claimed: Object.values(roleData.signInReward ?? {}).some(doneThisGameDay) },
+      { name: "俱乐部", cmd: "legion_signin", claimed: doneThisGameDay(statisticsTime["legion:sign:in"]) },
       { name: "领取每日礼包", cmd: "discount_claimreward" },
       { name: "领取每日免费奖励", cmd: "collection_claimfreereward" },
-      { name: "领取免费礼包", cmd: "card_claimreward" },
-      { name: "领取永久卡礼包", cmd: "card_claimreward", params: { cardId: 4003 } },
+      { name: "领取免费礼包", cmd: "card_claimreward", claimed: doneThisGameDay(roleData.cardTime?.[1]?.lastClaimTime) },
+      { name: "领取永久卡礼包", cmd: "card_claimreward", params: { cardId: 4003 },
+        claimed: doneThisGameDay(roleData.cardTime?.[4003]?.lastClaimTime) },
     ];
     if (settings.claimEmail) {
       fixedRewards.push({ name: "领取邮件奖励", cmd: "mail_claimallattachment" });
     }
+    let collectionRewardConfirmed = false;
+    const claimCollectionReward = async (name) => {
+      if (collectionRewardConfirmed) return;
+      try {
+        await this.executeGameCommand(tokenId, "collection_claimfreereward", {}, name);
+        collectionRewardConfirmed = true;
+      } catch (error) {
+        if (error.dailySkipReason) collectionRewardConfirmed = true;
+        throw error;
+      }
+    };
     fixedRewards.forEach(reward => {
-      taskList.push({ name: reward.name, execute: () => this.executeGameCommand(tokenId, reward.cmd, reward.params || {}, reward.name) });
+      const execute = reward.cmd === "collection_claimfreereward"
+        ? () => claimCollectionReward(reward.name)
+        : () => this.executeGameCommand(tokenId, reward.cmd, reward.params || {}, reward.name);
+      taskList.push({ name: reward.name, execute, skipReason: reward.claimed ? '游戏已确认本日领取' : undefined });
     });
 
-    taskList.push({ name: "开始领取珍宝阁礼包", execute: () => this.executeGameCommand(tokenId, "collection_goodslist", {}, "开始领取珍宝阁礼包") });
-    taskList.push({ name: "领取珍宝阁免费礼包", execute: () => this.executeGameCommand(tokenId, "collection_claimfreereward", {}, "领取珍宝阁免费礼包") });
+    taskList.push({ name: "开始领取珍宝阁礼包", execute: () => {
+      if (!collectionRewardConfirmed) return this.executeGameCommand(tokenId, "collection_goodslist", {}, "开始领取珍宝阁礼包");
+    } });
+    taskList.push({ name: "领取珍宝阁免费礼包", execute: () => claimCollectionReward("领取珍宝阁免费礼包") });
 
     // 5. 免费活动
     if (isTodayAvailable(statistics["artifact:normal:lottery:time"])) {
@@ -239,8 +396,17 @@ export class DailyTaskRunner {
         taskList.push({ name: `${kingdoms[gid - 1]}灯神免费扫荡`, execute: () => this.executeGameCommand(tokenId, "genie_sweep", { genieId: gid }, `${kingdoms[gid - 1]}灯神免费扫荡`) });
       }
     }
-    for (let i = 0; i < 3; i++) {
-      taskList.push({ name: `领取免费扫荡卷 ${i + 1}/3`, execute: () => this.executeGameCommand(tokenId, "genie_buysweep", {}, `领取免费扫荡卷 ${i + 1}`) });
+    const sweepTicketCount = statistics['genie:sweep:buy'];
+    const claimedSweepTickets = doneThisGameDay(statisticsTime['genie:sweep:buy']) && Number.isInteger(sweepTicketCount) && sweepTicketCount >= 0
+      ? Math.min(sweepTicketCount, sweepTicketSteps.length) : 0;
+    const scheduledSweepTickets = new Set(selection
+      ? sweepTicketSteps.filter(name => selection.includes(name)).slice(0, sweepTicketSteps.length - claimedSweepTickets)
+      : sweepTicketSteps.slice(claimedSweepTickets));
+    for (const name of sweepTicketSteps) {
+      taskList.push({ name, freeSweepTicket: true,
+        skipReason: scheduledSweepTickets.has(name) ? undefined : `游戏已确认本日领取 ${claimedSweepTickets} 张免费扫荡券`,
+        execute: () => this.executeGameCommand(tokenId, "genie_buysweep", {}, name),
+      });
     }
 
     // 6. 黑市
@@ -265,16 +431,10 @@ export class DailyTaskRunner {
       taskList.push({ name: "阵容还原", execute: () => this.switchToFormationIfNeeded(tokenId, originalFormation, "初始阵容") });
     }
 
-    // 7. 任务奖励
-    for (let taskId = 1; taskId <= 10; taskId++) {
-      taskList.push({ name: `领取任务奖励${taskId}`, execute: () => this.executeGameCommand(tokenId, "task_claimdailypoint", { taskId }, `领取任务奖励${taskId}`, 5000) });
-    }
-    taskList.push({ name: "领取日常任务奖励", execute: () => this.executeGameCommand(tokenId, "task_claimdailyreward", {}, "领取日常任务奖励") });
-    taskList.push({ name: "领取周常任务奖励", execute: () => this.executeGameCommand(tokenId, "task_claimweekreward", {}, "领取周常任务奖励") });
     taskList.push({ name: "领取通行证奖励", execute: () => this.executeGameCommand(tokenId, "activity_recyclewarorderrewardclaim", { actId: 1 }, "领取通行证奖励") });
 
-    if (Array.isArray(customSettings?.retryStepNames)) {
-      const allowed = new Set(customSettings.retryStepNames);
+    if (Array.isArray(selection)) {
+      const allowed = new Set(selection);
       taskList.splice(0, taskList.length, ...taskList.filter(task => allowed.has(task.name)));
     }
 
@@ -283,37 +443,80 @@ export class DailyTaskRunner {
     this.log(`共有 ${totalTasks} 个任务待执行`);
 
     const steps = [];
+    let interrupted;
+    let sweepTicketLimit;
     for (let i = 0; i < taskList.length; i++) {
       const task = taskList[i];
+      const skipReason = task.skipReason || (task.freeSweepTicket && sweepTicketLimit);
+      if (skipReason) {
+        steps.push({ name: task.name, status: 'skip', reason: skipReason });
+        continue;
+      }
       const status = this.tokenStore.getWebSocketStatus(tokenId);
       if (status !== 'connected') {
         this.log(`连接已断开，尝试重连...`, "warning");
         try {
           await this.tokenStore.createWebSocketConnection(tokenId);
-          await new Promise(r => setTimeout(r, 3000));
+          if (!this.tokenStore.readInitialDailyRole) await new Promise(r => setTimeout(r, 3000));
           if (this.tokenStore.getWebSocketStatus(tokenId) !== 'connected') throw new Error('重连失败');
           this.log(`重连成功`, "success");
         } catch (e) {
           this.log(`重连失败，剩余任务跳过: ${e.message}`, "error");
           steps.push(...taskList.slice(i).map(t => ({ name: t.name, status: 'error', reason: `重连失败，未执行：${e.message}` })));
+          interrupted = e;
           break;
         }
       }
       this.stepErrors = [];
       this.stepCommands = 0;
       try {
-        await task.execute();
+        await measure(task.name, task.execute);
         steps.push({ name: task.name, status: this.stepErrors.length ? 'error' : this.stepCommands ? 'ok' : 'skip', reason: this.stepErrors.join('；') || (this.stepCommands ? undefined : '无需执行或条件不满足') });
-        if (this.callbacks?.onProgress) this.callbacks.onProgress(Math.floor(((i + 1) / totalTasks) * 100));
-        await new Promise(r => setTimeout(r, this.delaySettings.taskDelay));
+        if (this.callbacks?.onProgress) this.callbacks.onProgress(Math.floor(((i + 1) / (totalTasks + Number(runRewards))) * 100));
+        await this.waitForNextCommand(this.delaySettings.taskDelay);
       } catch (error) {
+        if (error.dailySkipReason) {
+          if (task.freeSweepTicket) sweepTicketLimit = error.dailySkipReason;
+          steps.push({ name: task.name, status: 'skip', reason: error.dailySkipReason });
+          this.log(`${task.name} · ${error.dailySkipReason}`);
+          continue;
+        }
         steps.push({ name: task.name, status: "error", reason: error.message });
         this.log(`任务执行失败: ${task.name} - ${error.message}`, "error");
+        if (error.dailyReset) {
+          interrupted = error;
+          steps.push(...taskList.slice(i + 1).map(next => ({
+            name: next.name, status: 'incomplete', stage: 'not_started', reason: `未执行：${error.message}`,
+          })));
+          break;
+        }
       }
     }
 
-    const status = aggregateStatus(steps);
+    const rewardStartedAt = workedMs();
+    if (runRewards) {
+      if (interrupted) steps.push(...(rewardSelection || [DAILY_REWARD_CHECK]).map(name => ({ name, stage: 'not_started', status: interrupted.dailyReset ? 'incomplete' : 'error', attempted: false, reason: `领奖未执行：${interrupted.message}` })));
+      else steps.push(...await reconcileDailyRewards({
+        ...this.rewardOptions,
+        loadConfig: configLoad?.forRewards,
+        measure,
+        selection: rewardSelection,
+        checkOnly: customSettings?.retryRewardChecks,
+        readRole: options => this.readRewardRole(tokenId, options),
+        claim: (item, validateRetry) => this.executeGameCommand(tokenId, item.command, item.params, item.name, 8000, validateRetry),
+      }));
+    }
+
+    if (runRewards && !interrupted) this.callbacks?.onProgress?.(100);
+    const effectiveSteps = steps.filter(step => step.status !== 'skip');
+    const status = aggregateStatus(effectiveSteps);
     this.log(`日常任务结束：${steps.filter(s => s.status === 'ok').length}/${totalTasks} 项成功`, status === 'ok' ? 'success' : 'warning');
-    return { status, steps };
+    const timing = {
+      taskMs: Math.max(0, Math.round(rewardStartedAt - startedAt)),
+      rewardMs: runRewards && !interrupted ? Math.max(0, Math.round(workedMs() - rewardStartedAt)) : 0,
+      configMs: configLoad?.elapsedMs() ?? 0,
+      slowSteps: measuredSteps.sort((a, b) => b.durationMs - a.durationMs).filter(step => step.durationMs > 0).slice(0, 3),
+    };
+    return { status, steps, timing };
   }
 }

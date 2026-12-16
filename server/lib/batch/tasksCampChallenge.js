@@ -43,7 +43,7 @@ export function createTasksCampChallenge(deps) {
           const settings = await loadSettings?.(tokenId) || {};
           const outcome = await runCampChallenge({
             ...deps.campChallengeOptions,
-            send: (cmd, params, timeout) => tokenStore.sendMessageWithPromise(tokenId, cmd, params, timeout),
+            send: (cmd, params, timeout, options) => tokenStore.sendMessageWithPromise(tokenId, cmd, params, timeout, options),
             settings, stopped: () => shouldStop.value,
             log: (text, type) => addLog({ time: new Date().toLocaleTimeString(), message: `[${token?.name || tokenId}] ${text}`, type }),
           });

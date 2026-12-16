@@ -112,7 +112,7 @@ test("multi-game bootstrap gates every game runtime behind the storage bridge", 
 test("multi-game bootstrap waits for boot completion before reporting ready", async () => {
   let resolveBoot;
   let scriptsAtBoot;
-  const { loadedScripts, messages } = executeBootstrap((scripts) => {
+  const { loadedScripts, messages, splash } = executeBootstrap((scripts) => {
     scriptsAtBoot = scripts;
     return {
       then(resolve) {
@@ -126,9 +126,11 @@ test("multi-game bootstrap waits for boot completion before reporting ready", as
   assert.deepEqual(loadedScripts, expectedRuntimeFiles);
   assert.deepEqual(scriptsAtBoot, expectedRuntimeFiles);
   assert.deepEqual(messages, []);
+  assert.notEqual(splash.style.display, "none");
 
   resolveBoot();
   await flushBootstrap();
+  assert.equal(splash.style.display, "none");
   assert.equal(messages.length, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(messages[0])), {
     payload: {
@@ -169,6 +171,7 @@ test("multi-game bootstrap reports boot rejection as fatal", async () => {
   await flushBootstrap();
 
   assert.equal(splash.textContent, "游戏资源加载失败");
+  assert.notEqual(splash.style.display, "none");
   assert.equal(messages.length, 1);
   assert.equal(messages[0].payload.type, "fatal");
   assert.equal(messages[0].payload.code, "runtime-load-failed");

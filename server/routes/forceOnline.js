@@ -11,10 +11,14 @@ export function forceOnlineRoutes(forceOnlineService) {
   // 批量设置开启强制在线的账号列表
   r.post('/enabled', (req, res) => {
     const { tokenIds } = req.body;
-    const list = forceOnlineService.setEnabledTokens(req.userId, tokenIds);
-    // 立即对新开启的号发起保活
-    for (const id of list) forceOnlineService.ensureOnline(id).catch(() => {});
-    res.json({ ok: true, tokenIds: list });
+    try {
+      const list = forceOnlineService.setEnabledTokens(req.userId, tokenIds);
+      for (const id of list) forceOnlineService.ensureOnline(id, req.userId).catch(() => {});
+      res.json({ ok: true, tokenIds: list });
+    } catch (e) {
+      if (e.status) return res.status(e.status).json({ error: e.message });
+      throw e;
+    }
   });
 
   // 开/关单个账号
@@ -25,13 +29,14 @@ export function forceOnlineRoutes(forceOnlineService) {
       const result = await forceOnlineService.setOne(tokenId, req.userId, !!enabled, tokenName);
       res.json(result);
     } catch (e) {
+      if (e.status) return res.status(e.status).json({ error: e.message });
       res.status(500).json({ ok: false, msg: e.message });
     }
   });
 
   // 全部状态
-  r.get('/status', (_req, res) => {
-    res.json(forceOnlineService.getAllStatus());
+  r.get('/status', (req, res) => {
+    res.json(forceOnlineService.getAllStatus(req.userId));
   });
 
   return r;

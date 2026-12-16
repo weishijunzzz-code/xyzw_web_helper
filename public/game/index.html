@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html data-single-game>
   <head>
     <meta charset="utf-8" />
     <title>鲨鱼之王</title>
@@ -39,7 +39,8 @@
 
     <link rel="stylesheet" type="text/css" href="style-mobile.1777a.css" />
     <link rel="icon" href="favicon.8de18.ico" />
-    <script src="embedded-hud.js?v=long-press-1"></script>
+    <script src="embedded-game-http.js"></script>
+    <script src="embedded-hud.js?v=pc-script-tools-1"></script>
   </head>
   <body>
     <canvas
@@ -47,7 +48,7 @@
       oncontextmenu="event.preventDefault()"
       tabindex="0"
     ></canvas>
-    <div id="splash">
+    <div id="splash" role="status">
       <div class="progress-bar stripes">
         <span style="width: 0%"></span>
       </div>
@@ -58,16 +59,9 @@
     <script src="game-defines.a175e.js" charset="utf-8"></script>
     <script src="main.2a00e.js" charset="utf-8"></script>
     <script src="cocos2d-js-min.a5841.js" charset="utf-8"></script>
-    <script src="xh.js" charset="utf-8"></script>
+    <script src="xh.js?v=pc-script-tools-1" charset="utf-8"></script>
     <script src="sh1.js" charset="utf-8"></script>
     <script src="diagnose_require.js" charset="utf-8"></script>
-    <script type="text/javascript">
-      (function () {
-        window.HtmlIsLoaded = true;
-        var splash = document.getElementById("splash");
-        splash.style.display = "none";
-        window.boot();
-      })();
-    </script>
+    <script src="single-game-bootstrap.js"></script>
   </body>
 </html>

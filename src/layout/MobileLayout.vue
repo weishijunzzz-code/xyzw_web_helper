@@ -47,7 +47,9 @@
     <main class="mobile-main" :class="{ 'has-bottom-nav': showBottomNav }">
       <router-view v-slot="{ Component, route }">
         <transition name="slide" mode="out-in">
-          <component :is="Component" :key="route.path" />
+          <KeepAlive include="MobilePushingLevels">
+            <component :is="Component" :key="route.path" />
+          </KeepAlive>
         </transition>
       </router-view>
     </main>

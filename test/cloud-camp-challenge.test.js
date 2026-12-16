@@ -61,6 +61,8 @@ test('more than three remaining wins are executed until server quota is exhauste
   const f = fixture({ nodes: Array.from({ length: 10 }, (_, i) => i + 11), used: 0 });
   const result = await f.run();
   assert.equal(f.state.attacks.length, 10); assert.equal(result.camp.wins, 10); assert.equal(result.camp.remaining, 0); assert.equal(result.status, 'ok');
+  assert.equal(result.camp.confirmedBattles, 10);
+  assert.equal(result.camp.usedThisRun, 10);
 });
 test('real defeat after winning simulations refreshes counters and tries other 二区 targets first', async () => {
   const f = fixture({ nodes: [1, 11, 12], used: 8, attack(params, state) {
@@ -85,10 +87,24 @@ test('known result with no observable progress stops without pretending quota ex
   const f = fixture({ used: 0, attack() { return { battleData: { result: { isWin: true } } }; } });
   const result = await f.run(); assert.equal(result.status, 'incomplete'); assert.equal(result.camp.remaining, 10); assert.match(result.reason, /无进展/); assert.equal(f.state.attacks.length, 1);
 });
+test('another target changing does not count as the selected account using a challenge', async () => {
+  const f = fixture({ nodes: [11, 12], attack(_params, state) {
+    state.defenders[12].defeated = true;
+    return { battleData: { result: { isWin: true } } };
+  } });
+  const result = await f.run();
+  assert.equal(result.status, 'incomplete');
+  assert.equal(result.camp.confirmedBattles, 0);
+  assert.equal(result.camp.usedThisRun, 0);
+  assert.deepEqual(f.state.attacks, [11]);
+});
 test('simulation unavailability never falls back to random battle; explicit rate limiting retries once', async () => {
   let limited = false;
   const unavailable = fixture({ spar() { return {}; } });
-  assert.equal((await unavailable.run()).status, 'incomplete'); assert.equal(unavailable.state.attacks.length, 0);
+  const outcome = await unavailable.run();
+  assert.equal(outcome.status, 'incomplete');
+  assert.match(outcome.reason, /模拟结果未确认/);
+  assert.equal(unavailable.state.attacks.length, 0);
   const rate = fixture({ spar() { if (!limited) { limited = true; return { code: 400340, hint: '限频' }; } return { battleData: { result: { isWin: true } } }; } });
   assert.equal((await rate.run()).status, 'ok'); assert(rate.state.waits.includes(11000)); assert.equal(rate.state.simulations.length, 4);
 });
@@ -103,9 +119,13 @@ test('stored formation, heroes, weapon and pet agree and the original slot is re
   assert.deepEqual(params, { battleTeam: { 0: 102 }, lordWeaponId: 8, petUId: 'pet-9' });
 });
 test('server-declared exhaustion is authoritative; already exhausted days do not launch a challenge', async () => {
-  const full = fixture({ used: 10 }); assert.equal((await full.run()).status, 'ok'); assert.equal(full.state.attacks.length, 0);
+  const full = fixture({ used: 10 });
+  const alreadyFull = await full.run();
+  assert.equal(alreadyFull.status, 'skip');
+  assert.equal(alreadyFull.camp.confirmedBattles, 0);
+  assert.equal(full.state.attacks.length, 0);
   const rejected = fixture({ attack() { throw new Error('服务器错误: 123 - 今日营地挑战次数已用完'); } });
-  const result = await rejected.run(); assert.equal(result.status, 'ok'); assert.equal(result.camp.quotaConfirmed, true); assert.equal(result.camp.remaining, 0);
+  const result = await rejected.run(); assert.equal(result.status, 'skip'); assert.equal(result.camp.quotaConfirmed, true); assert.equal(result.camp.remaining, 0);
 });
 test('Shanghai calendar and non-match days are handled without spending attempts', async () => {
   assert.deepEqual(campCalendar(new Date('2026-11-16T17:00:00Z')), { key: '261117', weekday: '2' });

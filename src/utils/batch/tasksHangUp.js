@@ -2,6 +2,7 @@
  * 挂机、答题、签到类任务
  * 包含: claimHangUpRewards, batchAddHangUpTime, batchStudy, batchclubsign
  */
+import { getMonthlyWarGuessWindow } from "@/utils/apexRules.js";
 import { fillHangUpTime, runWithDailyTaskLock } from "@/utils/dailyTaskState";
 
 /**
@@ -586,8 +587,9 @@ export function createTasksHangUp(deps) {
    * 月赛助威
    * @param {number} legionId - 俱乐部ID
    * @param {number} guessCoin - 竞猜币数量
+   * @param {Array} [schedule] - 已校验的月赛开放时段
    */
-  const batchWarGuessCheer = async (legionId, guessCoin) => {
+  const batchWarGuessCheer = async (legionId, guessCoin, schedule) => {
     if (selectedTokens.value.length === 0) {
       message.warning("请先选择账号");
       return;
@@ -596,6 +598,14 @@ export function createTasksHangUp(deps) {
       message.warning("请选择要助威的俱乐部");
       return;
     }
+    const window = getMonthlyWarGuessWindow(Date.now(), schedule);
+    if (!window?.open) {
+      message.warning("当前未开放月赛助威");
+      return;
+    }
+    const checkDeadline = () => {
+      if (Date.now() >= window.closesAt) throw new Error("月赛助威已截止");
+    };
 
     isRunning.value = true;
     shouldStop.value = false;
@@ -615,6 +625,7 @@ export function createTasksHangUp(deps) {
           type: "info",
         });
         await ensureConnection(tokenId);
+        checkDeadline();
 
         // 尝试领取拍手器
         try {
@@ -685,6 +696,7 @@ export function createTasksHangUp(deps) {
           return;
         }
 
+        checkDeadline();
         const result = await tokenStore.sendMessageWithPromise(
           tokenId,
           "warguess_startguess",

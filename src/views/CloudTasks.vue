@@ -132,12 +132,13 @@
               <p class="cloud-card-description" :title="taskSelectionSummary(t)">{{ taskSelectionSummary(t) }}</p>
               <code class="cloud-task-cron">{{ t.cron }}</code>
               <div class="cloud-task-result">
+                <NTag v-if="activeRunLabel(t.activeRunState)" size="tiny" :type="t.activeRunState === 'running' ? 'info' : 'warning'" :bordered="false">{{ activeRunLabel(t.activeRunState) }}</NTag>
                 <template v-if="t.lastRun"><span>上次 {{ formatTime(t.lastRun) }}</span><NTag size="tiny" :type="executionStatus(t.lastResult).type" :bordered="false">{{ executionStatus(t.lastResult).label }}</NTag></template>
-                <span v-else>尚未执行</span>
+                <span v-else-if="!t.activeRunState">尚未执行</span>
               </div>
               <div class="cloud-next-run">下次运行：{{ nextRunLabel(t) }}</div>
               <div class="cloud-card-actions">
-                <NButton v-if="t.lastResult" size="small" quaternary @click="openExecutionDetail(t)">执行详情</NButton>
+                <NButton v-if="t.lastResult || t.activeRunId" size="small" quaternary @click="openExecutionDetail(t)">执行详情</NButton>
                 <NButton size="small" quaternary @click="openExecutionDetail(t, true)">执行记录</NButton>
                 <NButton size="small" type="primary" secondary :disabled="tasksLocked" @click="runTaskNow(t)">立即执行</NButton>
                 <NButton size="small" quaternary :disabled="tasksLocked" @click="startEditTask(t)">编辑</NButton>
@@ -154,18 +155,30 @@
 
       <NModal :show="!!executionDetail" preset="card" title="执行详情" class="cloud-execution-modal" :style="{ width: '92vw', maxWidth: '720px' }" @update:show="value => { if (!value) executionDetail = null; }">
         <template v-if="executionDetail">
-          <p>{{ executionDetail.name }} · {{ currentRun?.state === 'running' ? '执行中／等待账号队列' : executionStatus(executionDetail.lastResult).label }}</p>
+          <p>{{ executionDetail.name }} · {{ activeRunLabel(currentRun?.state) || (recordBusy && !currentRun ? '读取中' : executionStatus(displayedRunResult).label) }}</p>
+          <p v-if="currentRun?.startedAt || currentRun?.finishedAt" class="cloud-muted">
+            <template v-if="currentRun.startedAt">开始 {{ formatTime(currentRun.startedAt) }}</template>
+            <template v-if="currentRun.finishedAt"> · 结束 {{ formatTime(currentRun.finishedAt) }}</template>
+            <template v-if="runElapsedMs !== null"> · 用时 {{ formatDuration(runElapsedMs) }}</template>
+            <template v-if="displayedRunResult?.summary?.accountConcurrency"> · 并发上限 {{ displayedRunResult.summary.accountConcurrency }} 个账号</template>
+          </p>
+          <p v-if="currentRun" class="cloud-muted" :title="currentRun.dailyRewardVersion">运行编号 {{ currentRun.id }} · 领奖版本 {{ currentRun.dailyRewardVersion?.slice(0, 12) || '未记录' }}</p>
           <NAlert v-if="runError" type="error" class="cloud-notice">{{ runError }}</NAlert>
           <NSpace v-if="historyEnabled" vertical class="cloud-notice">
-            <NSelect :value="currentRun?.id" :options="runOptions" :loading="recordBusy" placeholder="选择执行记录" @update:value="selectRun" />
+            <NSelect :value="currentRun?.id" :options="runOptions" :loading="recordBusy" aria-label="执行记录" placeholder="选择执行记录" @update:value="chooseRun" />
             <NButton v-if="canLoadMoreRuns" size="small" :loading="recordBusy" @click="loadMoreRuns">加载更早记录</NButton>
             <span v-if="currentRun?.parentRunId" class="cloud-muted">本次为补跑，原记录：{{ currentRun.parentRunId }}</span>
           </NSpace>
-          <NAlert v-if="executionDetail.lastResult && executionDetail.lastResult.version !== 2" type="warning">旧版记录：使用旧成功判定，无法确认各账号实际完成情况。</NAlert>
+          <NAlert v-if="displayedRunResult && displayedRunResult.version !== 2" type="warning">旧版记录：使用旧成功判定，无法确认各账号实际完成情况。</NAlert>
           <p v-if="historyEnabled && !recordBusy && !runRows.length" class="cloud-muted">暂无独立执行记录；旧记录不能按账号失败项补跑。</p>
-          <p class="cloud-muted">此处展示执行反馈，不代表已独立核验游戏中的最终状态。</p>
-          <p v-if="executionDetail.lastResult?.error">{{ executionDetail.lastResult?.error }}</p>
-          <p v-if="executionDetail.lastResult?.summary?.reason">{{ executionDetail.lastResult?.summary.reason }}</p>
+          <p v-if="displayedRunResult?.error">{{ displayedRunResult.error }}</p>
+          <p v-if="displayedRunResult?.summary?.reason">{{ displayedRunResult.summary.reason }}</p>
+          <p v-if="currentRun?.progress" class="cloud-muted">
+            已记录 {{ currentRun.progress.entries.length }} 项
+            <span v-for="account in activeRunAccounts" :key="account.id">
+              <br>{{ account.stage === 'preflight' ? '正在连接' : '正在执行' }} {{ account.name }} · {{ TASK_LABELS[account.task] || account.task }}
+            </span>
+          </p>
           <div v-if="retryCandidates.length && currentRun?.state === 'finished'" class="cloud-retry-options">
             <h3>失败账号与子任务</h3>
             <p class="cloud-muted">已成功项目不会补跑。已提交或结果不明确的项目默认不选中；补跑可能重复消耗资源。</p>
@@ -174,20 +187,31 @@
             </NCheckboxGroup>
             <NButton size="small" :disabled="!selectedRetryKeys.length || retrySubmitting || currentRun?.state !== 'finished'" @click="showRetryConfirm = true">补跑失败项 ({{ selectedRetryKeys.length }})</NButton>
           </div>
-          <section v-for="(result, index) in executionDetail.lastResult?.summary?.results || []" :key="index" class="cloud-result-section">
-            <h3>{{ TASK_LABELS[result.task] || result.task }} · {{ outcomeLabels[result.status] || '未确认' }}</h3>
+          <section v-for="result in executionResults" :key="result.task" class="cloud-result-section">
+            <h3>{{ TASK_LABELS[result.task] || result.task }} · {{ runOutcomeLabel(result.status) }}</h3>
+            <p v-if="result.accounts" class="cloud-muted">
+              {{ result.status === 'running' || result.status === 'queued' ? '计划处理' : '已记录' }} {{ result.accounts.total ?? result.accounts.details?.length ?? 0 }} 个账号
+            </p>
             <p v-if="result.error || result.reason">{{ result.error || result.reason }}</p>
             <div v-for="account in result.accounts?.details || []" :key="account.id" class="cloud-account-result">
-              <strong>{{ account.name }} · {{ outcomeLabels[account.status] || '未确认' }}</strong>
+              <strong>{{ account.name }} · {{ runOutcomeLabel(account.status) }}</strong>
+              <p v-if="executionStageLabel(account.stage)" class="cloud-muted">{{ executionStageLabel(account.stage) }}</p>
               <p v-if="account.reason">{{ account.reason }}</p>
+              <p v-if="account.timing" class="cloud-muted">连接 {{ formatDuration(account.timing.connectionMs) }} · 普通任务 {{ formatDuration(account.timing.taskMs) }} · 领奖 {{ formatDuration(account.timing.rewardMs) }}<br>限频 {{ account.timing.rateLimitCount }} 次 · 冷却 {{ formatDuration(account.timing.cooldownMs) }} · 请求超时 {{ account.timing.requestTimeoutCount }} 次<span v-if="account.timing.configMs != null"> · 配置读取 {{ formatDuration(account.timing.configMs) }}</span></p>
+              <template v-if="account.timing?.slowSteps?.length">
+                <p class="cloud-muted">耗时最长的步骤</p>
+                <ul class="cloud-muted"><li v-for="(step, index) in account.timing.slowSteps" :key="index">{{ step.name }} · {{ formatDuration(step.durationMs) }}<span v-if="step.rateLimitCount"> · 限频 {{ step.rateLimitCount }} 次</span><span v-if="step.requestTimeoutCount"> · 请求超时 {{ step.requestTimeoutCount }} 次</span><span v-if="step.reason"> · {{ step.reason }}</span></li></ul>
+              </template>
+              <p v-if="account.arena">竞技场：已确认 {{ account.arena.confirmed }} 场 · 本轮计划 {{ account.arena.planned ?? '未知' }} 场</p>
               <div v-if="account.camp" class="cloud-camp-summary">
                 <p>营地次数：开始已用 {{ account.camp.initialUsed ?? '未知' }} · 结束已用 {{ account.camp.finalUsed ?? '未知' }} · 剩余 {{ account.camp.remaining ?? '未知' }}</p>
-                <p>本轮胜利 {{ account.camp.wins }} · 失败 {{ account.camp.losses }} · 结果不明 {{ account.camp.unknown }}</p>
+                <p v-if="account.camp.confirmedBattles != null">本轮已确认实战 {{ account.camp.confirmedBattles }} 场 · 确认消耗 {{ account.camp.usedThisRun }} 次</p>
+                <p>战斗响应 · 胜利 {{ account.camp.wins }} · 失败 {{ account.camp.losses }} · 结果不明 {{ account.camp.unknown }}</p>
                 <ul v-if="account.camp.battles?.length"><li v-for="(battle, battleIndex) in account.camp.battles" :key="battleIndex">区域{{ Math.ceil(battle.nodeId / 10) }} {{ battle.name }}：{{ outcomeLabels[battle.status] || '未确认' }}（模拟 {{ battle.simulatedWins }}/3 胜）</li></ul>
               </div>
               <p v-if="account.attempts?.length">连接尝试 {{ account.attempts.length }} 次 · {{ account.submitted ? '已提交过业务命令' : '未提交业务命令' }}</p>
               <ul v-if="account.attempts?.length"><li v-for="attempt in account.attempts" :key="attempt.attempt">第 {{ attempt.attempt }} 次：{{ attempt.status === 'ok' ? '就绪' : attempt.reason }}</li></ul>
-              <ul v-if="account.steps?.length"><li v-for="(step, stepIndex) in account.steps" :key="stepIndex">{{ step.name }}：{{ outcomeLabels[step.status] || '未确认' }}<span v-if="step.reason"> · {{ step.reason }}</span></li></ul>
+              <ul v-if="account.steps?.length"><li v-for="(step, stepIndex) in account.steps" :key="stepIndex">{{ step.name }}：{{ runOutcomeLabel(step.status) }}<span v-if="step.stage === 'not_started'"> · 尚未执行</span><span v-if="typeof step.requestSent === 'boolean'"> · {{ step.requestSent ? '已发送' : '未发送' }}<template v-if="step.serverRejected"> · 游戏拒绝</template><template v-if="step.verified"> · 已回读</template></span><span v-if="step.reason"> · {{ step.reason }}</span></li></ul>
             </div>
           </section>
         </template>
@@ -294,6 +318,9 @@
               <NSelect v-model:value="taskForm.executionMode" :options="executionModeOptions" />
               <span class="cloud-muted">按账号连续执行可复用连接；已有计划默认保留按任务批次执行。</span>
             </NSpace>
+          </NFormItem>
+          <NFormItem label="账号并发数">
+            <NSelect v-model:value="taskForm.maxActive" :options="accountConcurrencyOptions" aria-label="账号并发数" />
           </NFormItem>
           <NFormItem label="立即启用">
             <NSwitch v-model:value="taskForm.enabled" />
@@ -430,6 +457,7 @@ import { useCloudAuth } from "@/stores/cloudAuth";
 import { useTokenStore } from "@/stores/tokenStore";
 import { bossTimesOptions, formationOptions, isRetiredTreasureTask } from "@/utils/batch/constants.js";
 import { calculateNextRuns, validateCronExpression } from "@/utils/batch/cronUtils.js";
+import { getCloudAccountConcurrency, MAX_CLOUD_ACCOUNT_CONCURRENCY } from "@/utils/cloudTaskConcurrency.js";
 
 const { isMobile } = useMobile();
 
@@ -528,19 +556,9 @@ async function syncAllTokens() {
   let fail = 0;
   let seeded = 0;
   try {
-    // 批量读云端已有的账号设置 key（已有则不覆盖，云端编辑为准）
-    let existingSettings = {};
-    try {
-      existingSettings =
-        (await settingsApi.batchGet(
-          localTokens.value.map((t) => `daily-settings:${t.id}`),
-        )) || {};
-    } catch {
-      /* 读失败则当作全缺失，按本地值补种 */
-    }
     for (const t of localTokens.value) {
       try {
-        await tokenApi.importTokens([
+        const imported = await tokenApi.importTokens([
           {
             id: t.id,
             name: t.name,
@@ -553,25 +571,26 @@ async function syncAllTokens() {
             avatar: t.avatar || "",
           },
         ]);
-        // 本地任务设置补种（云端缺失才推，含竞技场阵容等）
+        if (imported?.imported !== 1) {
+          fail++;
+          continue;
+        }
         const settingsKey = `daily-settings:${t.id}`;
-        if (existingSettings[settingsKey] == null) {
-          const localRaw = localStorage.getItem(settingsKey);
-          if (localRaw) {
-            try {
-              await settingsApi.put(settingsKey, JSON.parse(localRaw));
-              seeded++;
-            } catch {
-              /* 设置补种失败不影响 token 同步 */
-            }
+        const localRaw = localStorage.getItem(settingsKey);
+        if (localRaw) {
+          try {
+            const result = await settingsApi.seed(settingsKey, JSON.parse(localRaw));
+            if (result?.created) seeded++;
+          } catch {
+            /* 账号已保存，设置补种可稍后重试。 */
           }
         }
-        // BIN 数据（有才传；游戏连接解密需要）
         try {
           const bin = await getArrayBuffer(t.id);
           if (bin) await tokenApi.uploadBin(t.id, bin);
         } catch {
-          /* 无 BIN 也能连接部分账号，忽略 */
+          fail++;
+          continue;
         }
         ok++;
       } catch {
@@ -672,6 +691,7 @@ const taskForm = reactive({
   name: "",
   cron: "0 6 * * *",
   executionMode: "account",
+  maxActive: MAX_CLOUD_ACCOUNT_CONCURRENCY,
   tokenIds: [],
   selectedTasks: [],
   enabled: true,
@@ -813,6 +833,7 @@ function resetTaskForm() {
   taskForm.selectedTasks = [];
   taskForm.enabled = true;
   taskForm.executionMode = "account";
+  taskForm.maxActive = MAX_CLOUD_ACCOUNT_CONCURRENCY;
 }
 
 function openCreate() {
@@ -829,6 +850,7 @@ function startEditTask(t) {
   taskForm.selectedTasks = [...(t.settings?.selectedTasks || [])];
   taskForm.enabled = t.enabled !== false;
   taskForm.executionMode = t.settings?.executionMode === "account" ? "account" : "task";
+  taskForm.maxActive = getCloudAccountConcurrency(t.settings?.maxActive);
   showTaskModal.value = true;
 }
 
@@ -863,8 +885,8 @@ async function submitTask() {
     settings: {
       ...(scheduledTasks.value.find(t => t.id === editingTaskId.value)?.settings || {}),
       executionMode: taskForm.executionMode,
+      maxActive: taskForm.maxActive,
       selectedTasks: taskForm.selectedTasks,
-      maxActive: 3,
       commandDelay: 500,
       taskDelay: 1000,
     },
@@ -898,9 +920,12 @@ async function runTaskNow(t) {
     const result = await scheduledTasksApi.run(t.id);
     if (result?.status === "started") {
       pushLog("info", `「${t.name || t.id}」已在后台开始执行，进度见实时日志，结果稍后写入任务列表`);
-    } else {
-      pushLog("success", `执行完成: ${JSON.stringify(result).slice(0, 200)}`);
+    } else if (result?.status === "queued") {
+      pushLog("info", `「${t.name || t.id}」已排队，前面的计划结束后会自动执行`);
+    } else if (result?.status === "already_running") {
+      pushLog("info", `「${t.name || t.id}」已有一轮${activeRunLabel(result.state) || '正在处理'}`);
     }
+    if (result?.runId) await openExecutionDetail(t, false, result.runId);
     await refreshTasks();
   } catch (e) {
     pushLog("error", `执行失败: ${e.response?.data?.error || e.message}`);
@@ -1148,8 +1173,20 @@ function handlePush(raw) {
     }
   } else if (msg.type === "taskProgress") {
     pushLog("info", `[进度] ${msg.message || JSON.stringify(msg).slice(0, 120)}`);
+  } else if (msg.type === "scheduledRunState") {
+    refreshTasks();
+    if (executionDetail.value?.id === msg.taskId) {
+      historyEnabled.value = true;
+      refreshExecutionHistory({ force: true });
+    }
   } else if (msg.type === "taskComplete") {
-    if (msg.result?.persisted) { refreshTasks(); refreshExecutionHistory(); }
+    if (msg.result?.persisted) {
+      refreshTasks();
+      if (executionDetail.value?.id === msg.result.taskId) {
+        historyEnabled.value = true;
+        refreshExecutionHistory({ completedRunId: msg.result.runId, force: true });
+      }
+    }
     pushLog(msg.result?.status === "ok" ? "success" : "info", `[结束] ${msg.taskName || msg.message || ""}${msg.result?.status ? `：${outcomeLabels[msg.result.status] || "未确认"}` : ""}`);
   } else if (msg.type === "log") {
     pushLog(msg.level || "info", msg.message || "");
@@ -1168,6 +1205,9 @@ function statusText(s) {
 }
 
 const executionModeOptions = [{ label: '按账号连续执行', value: 'account' }, { label: '按任务批次执行', value: 'task' }];
+const accountConcurrencyOptions = Array.from({ length: MAX_CLOUD_ACCOUNT_CONCURRENCY }, (_, index) => ({
+  label: `${index + 1} 个账号`, value: index + 1,
+}));
 const executionDetail = ref(null);
 const currentRun = ref(null);
 const runRows = ref([]);
@@ -1179,49 +1219,126 @@ const selectedRetryKeys = ref([]);
 const retrySubmitting = ref(false);
 const showRetryConfirm = ref(false);
 let recordRequest = 0;
-const runOptions = computed(() => runRows.value.map(run => ({ value: run.id, label: `${formatTime(run.startedAt)} · ${run.parentRunId ? '补跑' : '执行'} · ${run.state === 'running' ? '执行中' : outcomeLabels[run.status] || '未确认'}` })));
-const retryCandidates = computed(() => (currentRun.value?.result?.summary?.results || []).flatMap(result => (result.accounts?.details || []).filter(account => ['error', 'partial', 'unverified', 'incomplete'].includes(account.status)).map(account => ({ key: JSON.stringify([account.id, result.task]), tokenId: account.id, task: result.task, label: `${account.name} · ${TASK_LABELS[result.task] || result.task} · ${account.reason || outcomeLabels[account.status]}`, safeDefault: account.status === 'error' && account.stage === 'preflight' && !account.submitted }))));
-async function openExecutionDetail(task, forceHistory = false) {
+let runListOffset = 0;
+let pinnedRunId = null;
+let submittedRunId = null;
+const runOptions = computed(() => runRows.value.map(run => ({
+  value: run.id,
+  label: `${formatTime(run.queuedAt || run.startedAt)} · ${run.parentRunId ? '补跑' : run.source === 'cron' ? '定时' : '执行'} · ${activeRunLabel(run.state) || outcomeLabels[run.status] || '未确认'}`,
+})));
+const displayedRunResult = computed(() => currentRun.value?.result ??
+  (!historyEnabled.value || (!currentRun.value && !recordBusy.value && !runError.value && !runRows.value.length && !submittedRunId)
+    ? executionDetail.value?.lastResult : null));
+const activeRunAccounts = computed(() => {
+  const active = currentRun.value?.progress?.active;
+  return Array.isArray(active) ? active : active ? [active] : [];
+});
+const runElapsedMs = computed(() => {
+  const startedAt = Date.parse(currentRun.value?.startedAt);
+  const finishedAt = Date.parse(currentRun.value?.finishedAt);
+  return finishedAt >= startedAt ? finishedAt - startedAt : null;
+});
+const executionResults = computed(() => {
+  const stored = displayedRunResult.value?.summary?.results;
+  if (stored) return stored;
+  const run = currentRun.value;
+  if (!run?.snapshot || !activeRunLabel(run.state)) return [];
+  const accounts = new Map(cloudTokens.value.map(account => [account.id, account.name]));
+  const records = new Map((run.progress?.entries || []).map(({ task, account }) => [JSON.stringify([task, account.id]), account]));
+  const active = new Map(activeRunAccounts.value.map(account => [JSON.stringify([account.task, account.id]), account]));
+  const tokenIds = [...new Set(run.snapshot.tokenIds || [])];
+  return [...new Set(run.snapshot.settings?.selectedTasks || [])].map(task => ({
+    task,
+    status: run.state,
+    accounts: {
+      details: tokenIds
+        .filter(id => !run.selection || run.selection.some(item => item.task === task && item.tokenId === id))
+        .map(id => {
+          const key = JSON.stringify([task, id]);
+          const recorded = records.get(key);
+          if (recorded) return recorded;
+          const working = active.get(key);
+          if (working) return { ...working, status: 'running' };
+          return { id, name: accounts.get(id) || id, status: 'queued', stage: 'not_started' };
+        }),
+    },
+  }));
+});
+const retryCandidates = computed(() => (currentRun.value?.result?.summary?.results || []).flatMap(result =>
+  (result.accounts?.details || []).filter(account => ['error', 'partial', 'unverified', 'incomplete'].includes(account.status)).map(account => ({
+    key: JSON.stringify([account.id, result.task]),
+    tokenId: account.id,
+    task: result.task,
+    label: `${account.name} · ${TASK_LABELS[result.task] || result.task} · ${account.reason || outcomeLabels[account.status]}`,
+    safeDefault: account.status === 'error' && ['preflight', 'configuration', 'state', 'not_started'].includes(account.stage) && !account.submitted && account.retryEligible !== false,
+  })),
+));
+async function openExecutionDetail(task, forceHistory = false, runId = null) {
   recordRequest++;
   executionDetail.value = task;
   currentRun.value = null; runRows.value = []; runError.value = ''; selectedRetryKeys.value = [];
-  historyEnabled.value = forceHistory || !!task.lastResult?.runId;
-  if (historyEnabled.value) await refreshExecutionHistory(forceHistory ? undefined : task.lastResult?.runId, true);
+  recordBusy.value = false;
+  canLoadMoreRuns.value = false;
+  runListOffset = 0;
+  pinnedRunId = null;
+  submittedRunId = runId;
+  historyEnabled.value = forceHistory || !!(runId || task.activeRunId || task.lastResult?.runId);
+  if (historyEnabled.value) await refreshExecutionHistory({ force: true });
 }
-async function refreshExecutionHistory(preferredId, force = false) {
+async function refreshExecutionHistory({ completedRunId, force = false } = {}) {
   if (!executionDetail.value || !historyEnabled.value || (recordBusy.value && !force)) return;
   const id = executionDetail.value.id; const request = ++recordRequest;
   recordBusy.value = true;
+  runError.value = '';
   try {
     const rows = await scheduledTasksApi.runs(id);
     if (request !== recordRequest || executionDetail.value?.id !== id) return;
-    runRows.value = rows; canLoadMoreRuns.value = rows.length === 20;
-    const runId = preferredId || currentRun.value?.id || rows[0]?.id;
-    if (runId) await selectRun(runId, request);
-  } catch (error) { runError.value = `读取执行记录失败：${error.response?.data?.error || error.message}`; }
-  finally { recordBusy.value = false; }
+    const pinnedRow = runRows.value.find(run => run.id === pinnedRunId);
+    runRows.value = pinnedRow && !rows.some(run => run.id === pinnedRow.id) ? [...rows, pinnedRow] : rows;
+    runListOffset = rows.length;
+    canLoadMoreRuns.value = rows.length === 20;
+    const active = rows.find(run => run.state === 'running') || rows.find(run => run.state === 'queued');
+    const runId = pinnedRunId || submittedRunId || active?.id || completedRunId || rows[0]?.id;
+    if (runId) {
+      if (currentRun.value?.id !== runId) currentRun.value = null;
+      await selectRun(runId, request);
+    }
+  } catch (error) {
+    if (request === recordRequest && executionDetail.value?.id === id) runError.value = `读取执行记录失败：${error.response?.data?.error || error.message}`;
+  } finally {
+    if (request === recordRequest) recordBusy.value = false;
+  }
 }
-async function selectRun(runId, inheritedRequest) {
-  if (!executionDetail.value) return;
-  const request = typeof inheritedRequest === 'number' ? inheritedRequest : ++recordRequest;
+function chooseRun(runId) {
+  pinnedRunId = runId;
+  submittedRunId = null;
+  return refreshExecutionHistory({ force: true });
+}
+async function selectRun(runId, request) {
   const id = executionDetail.value.id;
-  try {
-    const run = await scheduledTasksApi.getRun(id, runId);
-    if (request !== recordRequest || executionDetail.value?.id !== id) return;
-    const changed = currentRun.value?.id !== run.id;
-    currentRun.value = run;
-    executionDetail.value = { ...executionDetail.value, lastResult: run.result || { version: 2, status: 'unverified' } };
-    if (changed) selectedRetryKeys.value = retryCandidates.value.filter(item => item.safeDefault).map(item => item.key);
-  } catch (error) { runError.value = `读取执行详情失败：${error.response?.data?.error || error.message}`; }
+  const run = await scheduledTasksApi.getRun(id, runId);
+  if (request !== recordRequest || executionDetail.value?.id !== id) return;
+  const changed = currentRun.value?.id !== run.id;
+  currentRun.value = run;
+  if (submittedRunId === run.id && run.state === 'finished') submittedRunId = null;
+  if (changed) selectedRetryKeys.value = retryCandidates.value.filter(item => item.safeDefault).map(item => item.key);
 }
 async function loadMoreRuns() {
   if (recordBusy.value || !executionDetail.value) return;
+  const id = executionDetail.value.id;
+  const request = recordRequest;
   recordBusy.value = true;
   try {
-    const rows = await scheduledTasksApi.runs(executionDetail.value.id, runRows.value.length);
-    runRows.value.push(...rows); canLoadMoreRuns.value = rows.length === 20;
-  } catch (error) { runError.value = error.message; }
-  finally { recordBusy.value = false; }
+    const rows = await scheduledTasksApi.runs(id, runListOffset);
+    if (request !== recordRequest || executionDetail.value?.id !== id) return;
+    runListOffset += rows.length;
+    runRows.value.push(...rows.filter(run => !runRows.value.some(existing => existing.id === run.id)));
+    canLoadMoreRuns.value = rows.length === 20;
+  } catch (error) {
+    if (request === recordRequest && executionDetail.value?.id === id) runError.value = error.message;
+  } finally {
+    if (request === recordRequest) recordBusy.value = false;
+  }
 }
 async function submitFailedRetry() {
   if (!executionDetail.value || !currentRun.value || retrySubmitting.value || !selectedRetryKeys.value.length) return false;
@@ -1230,12 +1347,25 @@ async function submitFailedRetry() {
     const selection = retryCandidates.value.filter(item => selectedRetryKeys.value.includes(item.key)).map(({ tokenId, task }) => ({ tokenId, task }));
     const result = await scheduledTasksApi.retry(executionDetail.value.id, currentRun.value.id, selection);
     showRetryConfirm.value = false;
-    await refreshExecutionHistory(result.runId);
+    await refreshTasks();
+    return openExecutionDetail(executionDetail.value, true, result.runId);
   } catch (error) { runError.value = `补跑提交失败：${error.response?.data?.error || error.message}`; }
   finally { retrySubmitting.value = false; }
   return false;
 }
 const outcomeLabels = { ok: '成功', partial: '部分失败', error: '失败', skip: '跳过', unverified: '未确认', incomplete: '未完成' };
+function activeRunLabel(state) {
+  return { queued: '排队中', running: '执行中' }[state];
+}
+function runOutcomeLabel(status) {
+  return activeRunLabel(status) || outcomeLabels[status] || '未确认';
+}
+function executionStageLabel(stage) {
+  return {
+    preflight: '账号连接与校验', configuration: '日常配置读取', state: '游戏状态读取',
+    execution: '游戏任务执行', not_started: '尚未执行', interrupted: '执行中断',
+  }[stage];
+}
 function executionStatus(result) {
   if (result?.version !== 2) return { label: '旧版记录', type: 'default' };
   return { label: outcomeLabels[result.status] || '未确认', type: ({ ok: 'success', partial: 'warning', error: 'error', skip: 'default', unverified: 'warning', incomplete: 'warning' })[result.status] || 'warning' };
@@ -1243,6 +1373,10 @@ function executionStatus(result) {
 function formatTime(iso) {
   if (!iso || Number.isNaN(new Date(iso).getTime())) return '时间不可用';
   return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date(iso));
+}
+function formatDuration(ms) {
+  const seconds = Math.round((ms ?? 0) / 1000);
+  return seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
 }
 function nextRunLabel(task) {
   if (task.enabled === false) return '已停用';

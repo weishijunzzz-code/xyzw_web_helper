@@ -6,6 +6,13 @@
         <p>管理您的账户信息和偏好设置</p>
       </div>
 
+      <a-card v-if="showLocalGameScripts" class="profile-game-scripts" title="本地脚本">
+        <p>管理单开游戏启动时加载的脚本。</p>
+        <template #actions>
+          <n-button secondary @click="openScriptLibrary">管理脚本</n-button>
+        </template>
+      </a-card>
+
       <h2>基本信息</h2>
       <a-card>
         <a-form :model="userInfo" label-placement="left" label-width="80px">
@@ -155,12 +162,16 @@ import { useDialog, useMessage } from "naive-ui";
 import { onMounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import { useAccent } from "@/composables/useAccent";
+import { useLocalGameScripts } from "@/composables/useLocalGameScripts.js";
 import { useTheme } from "@/composables/useTheme";
 import { useAuthStore } from "@/stores/auth";
 import { collectFullBackup, downloadBackupFile } from "@/utils/fullBackup";
+import { isNativeGameApp } from "@/utils/runtimePlatform";
 
 const { themeMode, setThemeMode } = useTheme();
 const { accent, accentOptions, setAccent } = useAccent();
+const { open: openScriptLibrary } = useLocalGameScripts();
+const showLocalGameScripts = isNativeGameApp();
 useRouter();
 const message = useMessage();
 const dialog = useDialog();
@@ -331,6 +342,10 @@ h2 {
 
 .profile-section {
   margin-bottom: var(--spacing-2xl);
+}
+
+.profile-game-scripts :deep(.n-button) {
+  min-height: 44px;
 }
 
 .security-items {

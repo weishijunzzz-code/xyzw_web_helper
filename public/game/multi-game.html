@@ -32,7 +32,7 @@
       oncontextmenu="event.preventDefault()"
       tabindex="0"
     ></canvas>
-    <div id="splash">
+    <div id="splash" role="status">
       <div class="progress-bar stripes">
         <span style="width: 0%"></span>
       </div>
@@ -83,11 +83,13 @@
           for (const src of runtime) await loadScript(src);
           document.getElementById("minimizeBtn")?.click();
           window.HtmlIsLoaded = true;
-          document.getElementById("splash").style.display = "none";
           await window.boot();
+          document.getElementById("splash").style.display = "none";
           notify("ready");
         })().catch(() => {
-          document.getElementById("splash").textContent = "游戏资源加载失败";
+          const splash = document.getElementById("splash");
+          splash.style.backgroundImage = "none";
+          splash.textContent = "游戏资源加载失败";
           notify("fatal", "runtime-load-failed");
         });
       })();

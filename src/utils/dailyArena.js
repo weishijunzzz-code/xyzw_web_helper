@@ -19,7 +19,7 @@ export function getDailyFreeArenaRemaining(role) {
   return Math.max(0, FREE_LIMIT - freeAttemptsUsed(role));
 }
 
-function pickTarget(targets) {
+export function pickArenaTargetId(targets) {
   const candidate = Array.isArray(targets)
     ? targets[0]
     : targets?.rankList?.[0] ??
@@ -28,7 +28,7 @@ function pickTarget(targets) {
       targets?.targetList?.[0] ??
       targets?.list?.[0] ??
       targets;
-  return candidate?.roleId || candidate?.id || candidate?.targetId;
+  return candidate?.roleId || candidate?.id || candidate?.targetId || targets?.roleId || targets?.id || targets?.targetId;
 }
 
 export async function runDailyFreeArena({ readRole, command, prepare, pause }) {
@@ -41,7 +41,7 @@ export async function runDailyFreeArena({ readRole, command, prepare, pause }) {
   await command("arena_startarea", {}, "进入竞技场");
   while (used < FREE_LIMIT) {
     const targets = await command("arena_getareatarget", {}, "获取竞技场对手");
-    const targetId = pickTarget(targets);
+    const targetId = pickArenaTargetId(targets);
     if (!targetId) return false;
     await command(
       "fight_startareaarena",

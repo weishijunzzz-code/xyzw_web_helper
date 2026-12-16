@@ -23,13 +23,14 @@ const LU_BU_TEAM = { '0': 107 };
  * 流程：主服拿battlefield -> 建盐场连接 -> 进场 -> 吕布布阵 -> 循环创地
  */
 export class SaltFieldRunner {
-  constructor({ gameManager, tokenId, tokenName, userId, addLog, isInWindow }) {
+  constructor({ gameManager, tokenId, tokenName, userId, addLog, isInWindow, ownsAccount }) {
     this.gm = gameManager;
     this.tokenId = tokenId;
     this.tokenName = tokenName || tokenId;
     this._userId = userId || '';
     this.addLog = addLog || (() => {});
     this.isInWindow = isInWindow || (() => true);
+    this.ownsAccount = ownsAccount || (() => true);
 
     this.ws = null;
     this.battlefieldId = null;
@@ -83,12 +84,14 @@ export class SaltFieldRunner {
       let info = null;
       for (let attempt = 0; attempt < 4 && !this.stopFlag; attempt++) {
         try {
-          const status = this.gm.getConnectionStatus(this.tokenId);
+          if (!this.ownsAccount()) return;
+          const status = this.gm.getConnectionStatus(this.tokenId, this._userId);
           if (status !== 'connected') {
-            await this.gm.connectWithRetry(this.tokenId, this._userId || '', 2);
+            await this.gm.connectWithRetry(this.tokenId, this._userId, 2);
             await sleep(2000);
           }
-          const bfResp = await this.gm.sendMessageWithPromise(this.tokenId, 'legion_getbattlefield', {}, 8000);
+          if (!this.ownsAccount()) return;
+          const bfResp = await this.gm.sendMessageWithPromise(this.tokenId, 'legion_getbattlefield', {}, 8000, { userId: this._userId });
           const i = pick(bfResp, 'info');
           if (i && i.sid && i.battlefieldId) { info = i; break; }
         } catch (e) {
@@ -103,7 +106,8 @@ export class SaltFieldRunner {
         return;
       }
       this.battlefieldId = info.battlefieldId;
-      const token = this.gm.getActualToken(this.tokenId);
+      if (!this.ownsAccount()) return;
+      const token = this.gm.getActualToken(this.tokenId, this._userId);
       if (!token) { this.log('拿不到登录token，跳过', 'error'); this.status = 'failed'; this.running = false; return; }
 
       const socket = new LegionWarWebSocketClient({
@@ -123,7 +127,7 @@ export class SaltFieldRunner {
           this.stop();
         },
       });
-      if (this.stopFlag) return;
+      if (this.stopFlag || !this.ownsAccount()) return;
       this.log('进入战场...');
       const enterResp = await this.ws.sendWithPromise('war_enterbattlefield', { battlefieldId: this.battlefieldId, useGzip: true }, 10000);
       this.myCodeId = String(pick(enterResp, 'roleCodeId') ?? '');
@@ -144,9 +148,11 @@ export class SaltFieldRunner {
   }
 
   async _setTeam() {
+    if (!this.ownsAccount()) return;
     this.log('布阵：吕布单将...');
     await this.ws.sendWithPromise('war_teamsetbattleteam', { battlefieldId: this.battlefieldId, battleTeam: LU_BU_TEAM }, 8000);
     await sleep(800);
+    if (this.stopFlag || !this.ownsAccount()) return;
     const setResp = await this.ws.sendWithPromise('war_setbattleteam', { battlefieldId: this.battlefieldId, battleTeam: LU_BU_TEAM }, 8000);
     const setBf = pick(setResp, 'battlefield');
     if (setBf) this.mergeBattlefield(setBf);
@@ -172,7 +178,7 @@ export class SaltFieldRunner {
 
   async _digLoop() {
     this.log('开始循环创地');
-    while (!this.stopFlag && this.isInWindow()) {
+    while (!this.stopFlag && this.isInWindow() && this.ownsAccount()) {
       const me = this.myRole();
       if (!me || !me.position) { await sleep(1000); continue; }
       const { x, y } = me.position;
@@ -197,6 +203,7 @@ export class SaltFieldRunner {
         await sleep(500);
       }
       if (!arrived) { this.log('行军超时，重试', 'warning'); continue; }
+      if (this.stopFlag || !this.ownsAccount()) break;
 
       try {
         await this.ws.sendWithPromise('war_startattackbuilding', { battlefieldId: this.battlefieldId, buildingId: `${target.x}_${target.y}` }, 8000);

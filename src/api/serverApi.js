@@ -124,6 +124,8 @@ export const settingsApi = {
     api.get(`/settings/${encodeURIComponent(key)}`).then((r) => r.data?.value ?? null),
   put: (key, value) =>
     api.put(`/settings/${encodeURIComponent(key)}`, { value }).then((r) => r.data),
+  seed: (key, value) =>
+    api.put(`/settings/${encodeURIComponent(key)}`, { value, ifAbsent: true }).then((r) => r.data),
   batchGet: (keys) =>
     api.post("/settings/batch", { keys }).then((r) => r.data),
 };

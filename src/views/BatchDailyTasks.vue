@@ -431,6 +431,9 @@
             </n-tab-pane>
             <n-tab-pane name="dungeon" tab="副本">
               <n-space>
+                <n-button size="small" :disabled="isRunning" @click="showNightmareConfig = true">十殿配置</n-button>
+                <n-button size="small" :disabled="isRunning || !selectedTokens.length" @click="nightmareAutoLottery">十殿抽奖</n-button>
+                <n-button size="small" :disabled="isRunning || !selectedTokens.length" @click="nightmareStarChallenge">十殿星级挑战</n-button>
                 <n-button
                   size="small"
                   @click="climbTower"
@@ -739,11 +742,11 @@
                     selectedTokens.length === 0 ||
                     !isWarGuessActivityOpen
                   "
-                  :title="isWarGuessActivityOpen ? '' : warGuessActivityTip"
                 >
                   月赛助威
                 </n-button>
               </n-space>
+              <n-text v-if="!isWarGuessActivityOpen" depth="3">{{ warGuessActivityTip }}</n-text>
             </n-tab-pane>
           </n-tabs>
         </n-card>
@@ -2192,6 +2195,19 @@
               定时执行“批量申请俱乐部”时会对所有选中账号申请这个俱乐部。
             </div>
           </div>
+          <div v-if="taskForm.selectedTasks.includes('nightmareCharmPurchase')" class="setting-item">
+            <label class="setting-label">符咒层级与目标持有数量</label>
+            <n-checkbox-group v-model:value="taskForm.charmLayers">
+              <n-space>
+                <n-checkbox v-for="layer in NIGHTMARE_CHARM_LAYERS" :key="layer" :value="layer">第 {{ layer }} 层</n-checkbox>
+              </n-space>
+            </n-checkbox-group>
+            <n-space v-for="layer in taskForm.charmLayers" :key="layer" align="center">
+              <span>第 {{ layer }} 层</span>
+              <n-input-number v-model:value="taskForm.charmTargets[layer]" :min="1" :max="50" :precision="0" placeholder="默认 1 张" :aria-label="`第 ${layer} 层目标持有数量`" />
+            </n-space>
+            <n-text depth="3">使用游戏内点数补足所选层级。定时执行需要保持当前页面打开。</n-text>
+          </div>
         </div>
         <div class="modal-actions" style="margin-top: 20px; text-align: right">
           <n-button @click="showTaskModal = false" style="margin-right: 12px"
@@ -2201,6 +2217,19 @@
         </div>
       </div>
     </n-modal>
+
+    <NightmareConfigModal
+      v-model:show="showNightmareConfig"
+      :settings="batchSettings.nightmare"
+      :accounts="tokens"
+      :running="isRunning"
+      :statuses="nightmareTeamStatuses"
+      @saved="saveNightmareSettings"
+      @execute="executeNightmareTeam"
+      @create="createNightmareTeam"
+      @disband="disbandNightmareTeam"
+      @refresh="refreshNightmareTeamStatus"
+    />
 
     <!-- Batch Settings Modal -->
     <n-modal
@@ -2798,6 +2827,7 @@
     >
       <div class="settings-content">
         <div class="settings-grid" style="display: block">
+          <n-alert v-if="!isWarGuessActivityOpen" type="info">{{ warGuessActivityTip }}</n-alert>
           <div
             style="
               margin-bottom: 16px;
@@ -2818,7 +2848,7 @@
             <n-button
               type="primary"
               @click="handleWarGuessCheer"
-              :disabled="!selectedWarGuessLegionId || isRunning"
+              :disabled="!isWarGuessActivityOpen || !selectedWarGuessLegionId || isRunning"
             >
               助威
             </n-button>
@@ -3270,6 +3300,7 @@
 
 <script setup>
 import { Settings } from "@vicons/ionicons5";
+import NightmareConfigModal from "@/components/Nightmare/NightmareConfigModal.vue";
 
 import { useMessage } from "naive-ui";
 // Import required dependencies
@@ -3283,16 +3314,21 @@ import {
   ref,
   watch,
 } from "vue";
-import { $emit } from "@/stores/events/index.ts";
+import { $emit, onSome } from "@/stores/events/index.ts";
 import { gameTokens, tokenGroups, useTokenStore } from "@/stores/tokenStore";
 import { preloadQuestions } from "@/utils/studyQuestionsFromJSON.js";
 import { useKeepAlive } from "@/composables/useKeepAlive";
 import { useMobile } from "@/composables/useMobile";
+import { getMonthlyWarGuessWindow } from "@/utils/apexRules.js";
+import { loadMonthlyWarGuessSchedule, readCachedMonthlyWarGuessSchedule } from "@/utils/monthlyWarGuessSchedule.js";
+import { createTasksNightmare } from "@/utils/batch/tasksNightmare.js";
+import { NIGHTMARE_CHARM_LAYERS, normalizeTaskCharmSettings } from "@/utils/nightmareCharm.js";
+import { createDefaultNightmareSettings, normalizeNightmareSettings } from "@/utils/nightmareSettings.js";
 
 // Import batch task modules
 import {
   addTaskSaveLog,
-  availableTasks,
+  availableTasks as commonAvailableTasks,
   bossTimesOptions,
   // Constants
   boxTypeOptions,
@@ -3351,6 +3387,7 @@ import { DEFAULT_WEIRD_TOWER_MAX_CLIMB } from "@/utils/towerClimbLimit.js";
 
 // Initialize token store, message service, and task runner
 const tokenStore = useTokenStore();
+const availableTasks = [...commonAvailableTasks, { label: "抢十殿符咒", value: "nightmareCharmPurchase" }];
 const message = useMessage();
 const { isMobile } = useMobile();
 const weirdTowerMaxClimb = ref(DEFAULT_WEIRD_TOWER_MAX_CLIMB);
@@ -3495,63 +3532,36 @@ const isWeirdTowerItemsAvailable = computed(() => {
   return false;
 });
 
-// 获取本月第四个周日的日期
-const getFourthSundayOfMonth = () => {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = now.getMonth();
-
-  // 当月第一天
-  const firstDay = new Date(year, month, 1);
-  const dayOfWeek = firstDay.getDay(); // 0-6
-
-  // 计算第一个周日的日期 (1号是周日则为1，否则为 1 + 7 - dayOfWeek)
-  let firstSundayDate = 1 + ((7 - dayOfWeek) % 7);
-
-  // 仅针对2026年3月进行特殊处理
-  if (year === 2026 && month === 2 && dayOfWeek === 0) {
-    firstSundayDate = 8;
-  }
-
-  // 第四个周日 = 第一个周日 + 21天
-  return new Date(year, month, firstSundayDate + 21);
+const warGuessNow = ref(Date.now());
+const warGuessSchedule = ref(readCachedMonthlyWarGuessSchedule());
+const warGuessWindow = computed(() => getMonthlyWarGuessWindow(warGuessNow.value, warGuessSchedule.value));
+let warGuessRefreshTimer;
+const refreshWarGuessSchedule = async () => {
+  const updated = await loadMonthlyWarGuessSchedule();
+  if (updated && warGuessRefreshTimer !== undefined) warGuessSchedule.value = updated;
 };
-
-const isWarGuessActivityOpen = computed(() => {
-  const now = new Date();
-
-  // 手动修正：2026年3月1日开放
-  if (
-    now.getFullYear() === 2026 &&
-    now.getMonth() === 2 &&
-    now.getDate() === 1
-  ) {
-    const hour = now.getHours();
-    const minute = now.getMinutes();
-    if (hour < 19 || (hour === 19 && minute <= 55)) return true;
-  }
-
-  const fourthSunday = getFourthSundayOfMonth();
-
-  // 检查是否是今天
-  if (now.getDate() !== fourthSunday.getDate()) return false;
-
-  // 检查时间 00:00 - 19:55
-  const hour = now.getHours();
-  const minute = now.getMinutes();
-  if (hour > 19 || (hour === 19 && minute > 55)) return false;
-
-  return true;
-});
+const isWarGuessActivityOpen = computed(() => warGuessWindow.value?.open === true);
+const warGuessDateFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: 'long', day: 'numeric' });
+const warGuessTimeFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', timeStyle: 'short', hourCycle: 'h23' });
 
 const warGuessActivityTip = computed(() => {
   if (isWarGuessActivityOpen.value) return "";
 
-  const fourthSunday = getFourthSundayOfMonth();
-  const month = fourthSunday.getMonth() + 1;
-  const date = fourthSunday.getDate();
-  return `月赛助威仅在每月第四个周日 (${month}月${date}日) 00:00-19:55 开放`;
+  const window = warGuessWindow.value;
+  if (!window) return '暂无可用的月赛助威赛程';
+  const date = warGuessDateFormat.format(window.startsAt);
+  const deadline = warGuessTimeFormat.format(window.closesAt);
+  return warGuessNow.value >= window.closesAt
+    ? `本场助威已于 ${deadline} 截止（北京时间）`
+    : `助威将于 ${date} 00:00 开放，${deadline} 截止（北京时间）`;
 });
+
+function confirmWarGuessOpen() {
+  warGuessNow.value = Date.now();
+  if (isWarGuessActivityOpen.value) return true;
+  message.warning(warGuessActivityTip.value);
+  return false;
+}
 
 const selectedTokens = ref([]);
 const tokenStatus = ref({}); // { tokenId: 'waiting' | 'running' | 'completed' | 'failed' }
@@ -3651,6 +3661,7 @@ const warGuessRowProps = (row) => {
 };
 
 const openWarGuessModal = () => {
+  if (!confirmWarGuessOpen()) return;
   showWarGuessModal.value = true;
   // Reset selection
   selectedWarGuessLegionId.value = null;
@@ -3723,6 +3734,7 @@ const fetchWarGuessRank = async () => {
 };
 
 const handleWarGuessCheer = async () => {
+  if (!confirmWarGuessOpen()) return;
   if (!selectedWarGuessLegionId.value) {
     message.warning("请先选择一个俱乐部");
     return;
@@ -3730,7 +3742,7 @@ const handleWarGuessCheer = async () => {
   // Close modal
   showWarGuessModal.value = false;
   // Call the batch function
-  await batchWarGuessCheer(selectedWarGuessLegionId.value, warGuessCoin.value);
+  await batchWarGuessCheer(selectedWarGuessLegionId.value, warGuessCoin.value, warGuessSchedule.value);
 };
 
 // ======================
@@ -3902,6 +3914,8 @@ const helperModalTitle = computed(() => {
 
 // Batch Settings State
 const showBatchSettingsModal = ref(false);
+const showNightmareConfig = ref(false);
+const nightmareTeamStatuses = reactive({});
 
 const defaultDreamPurchaseList = [];
 for (const merchantId in goldItemsConfig) {
@@ -3919,6 +3933,7 @@ const blackMarketItemOptions = blackMarketItemCatalog.map((item) => ({
 }));
 
 const batchSettings = reactive({
+  nightmare: createDefaultNightmareSettings(),
   dreamPurchaseList: defaultDreamPurchaseList,
   blackMarketPurchaseList: createDefaultBlackMarketPurchaseList(),
   warguessStorePurchaseList: [7, 8, 9], // 默认购买的助威商店商品：随机红将碎片、白玉、军团币
@@ -4344,6 +4359,8 @@ const taskForm = reactive({
   selectedTokens: [], // Selected token IDs
   selectedTasks: [], // Selected task function names
   legionApplyTargetId: null, // Target legion for batchApplyLegion
+  charmLayers: [],
+  charmTargets: {},
   enabled: true, // Whether the task is enabled
 });
 
@@ -4397,6 +4414,7 @@ const taskGroupDefinitions = [
       "batchClaimFreeEnergy",
     ],
   },
+  { name: "nightmare", label: "十殿", tasks: ["nightmareCharmPurchase"] },
   {
     name: "resource",
     label: "资源",
@@ -4523,6 +4541,8 @@ const openTaskModal = () => {
     selectedTokens: [],
     selectedTasks: [],
     legionApplyTargetId: null,
+    charmLayers: [],
+    charmTargets: {},
     enabled: true,
   });
   taskScheduleSelectedGroupIds.value = [];
@@ -4556,9 +4576,14 @@ const editTask = (task) => {
     selectedTokens: [],
     selectedTasks: [],
     legionApplyTargetId: null,
+    charmLayers: [],
+    charmTargets: {},
     enabled: true,
   });
   Object.assign(taskForm, taskData);
+  const charmTargets = normalizeTaskCharmSettings(task).targets;
+  taskForm.charmLayers = NIGHTMARE_CHARM_LAYERS.filter(layer => taskData.charmLayers?.includes(layer));
+  taskForm.charmTargets = { ...charmTargets };
   taskScheduleSelectedGroupIds.value = [];
   showTaskModal.value = true;
 };
@@ -4640,6 +4665,11 @@ const saveTask = () => {
   }
 
   // Format runTime as string for storage
+  const schedulesCharms = taskForm.selectedTasks.includes("nightmareCharmPurchase");
+  if (schedulesCharms && !taskForm.charmLayers.length) {
+    message.warning("请至少选择一层十殿符咒");
+    return;
+  }
   let formattedRunTime = null;
   if (taskForm.runType === "daily" && taskForm.runTime) {
     const time = new Date(taskForm.runTime);
@@ -4659,6 +4689,10 @@ const saveTask = () => {
     selectedTokens: [...taskForm.selectedTokens],
     selectedTasks: [...taskForm.selectedTasks],
     legionApplyTargetId: Number(taskForm.legionApplyTargetId || 0) || null,
+    ...(schedulesCharms && {
+      charmLayers: [...taskForm.charmLayers],
+      charmTargets: normalizeTaskCharmSettings(taskForm).targets,
+    }),
     enabled: taskForm.enabled,
   };
 
@@ -4958,6 +4992,7 @@ const nextExecutionTimes = ref({});
 // Update countdowns for all tasks
 const updateCountdowns = () => {
   const now = Date.now();
+  warGuessNow.value = now;
 
   scheduledTasks.value.forEach((task) => {
     if (!task.enabled) {
@@ -5214,6 +5249,8 @@ onMounted(() => {
   scheduleTaskExecution();
   // Start countdown timer
   startCountdown();
+  warGuessRefreshTimer = setInterval(refreshWarGuessSchedule, 60 * 60 * 1000);
+  refreshWarGuessSchedule();
   loadTaskTemplates();
   // 监听Token刷新等待事件
   $emit.on("token:refresh:waiting", handleTokenRefreshWaiting);
@@ -5221,6 +5258,9 @@ onMounted(() => {
 
 // Cleanup countdown interval on unmount
 onBeforeUnmount(() => {
+  shouldStop.value = true;
+  clearInterval(warGuessRefreshTimer);
+  warGuessRefreshTimer = undefined;
   if (countdownInterval) {
     clearInterval(countdownInterval);
     countdownInterval = null;
@@ -5330,6 +5370,10 @@ const verifyTaskDependencies = async (task) => {
       message: `=== 定时任务 ${task.name} 缺少目标俱乐部ID ===`,
       type: "error",
     });
+    return false;
+  }
+  if (task.selectedTasks.includes("nightmareCharmPurchase") && !task.charmLayers?.some(layer => NIGHTMARE_CHARM_LAYERS.includes(layer))) {
+    addLog({ time: new Date().toLocaleTimeString(), message: `定时任务 ${task.name} 未配置符咒层级`, type: "error" });
     return false;
   }
 
@@ -5495,6 +5539,8 @@ const executeScheduledTask = async (task) => {
           await taskFunction(true);
         } else if (taskName === "batchApplyLegion") {
           await taskFunction(task.legionApplyTargetId);
+        } else if (taskName === "nightmareCharmPurchase") {
+          await taskFunction(task);
         } else {
           await taskFunction();
         }
@@ -5507,7 +5553,7 @@ const executeScheduledTask = async (task) => {
       }
     };
     const needsSerialExecution = task.selectedTasks.some((name) =>
-      ["batchUseAndMergeItems", "batchApexClaimTasks", "batchApexVote", "pkroomAppoint"].includes(name),
+      ["batchUseAndMergeItems", "batchApexClaimTasks", "batchApexVote", "pkroomAppoint", "nightmareCharmPurchase"].includes(name),
     );
     const executeTasks = async () => {
       if (needsSerialExecution) {
@@ -6884,6 +6930,51 @@ const tasksApex = createTasksApex(createTaskDeps());
 const apexVoteRank = ref(1);
 const { batchApexGuess, batchApexClaimTasks, batchApexVote } = tasksApex;
 
+const subscribeNightmarePush = (event, tokenId, handler) => {
+  const listener = (session) => {
+    if (String(session.tokenId) === tokenId) handler(session.body);
+  };
+  onSome([event], listener);
+  return () => $emit.off(event, listener);
+};
+const {
+  nightmareAutoLottery,
+  nightmareStarChallenge,
+  nightmareCharmPurchase,
+  nightmareTeamStatus,
+  nightmarePrepareTeam,
+  nightmareDisbandTeam,
+  nightmareChallenge,
+} = createTasksNightmare({ ...createTaskDeps(), subscribe: subscribeNightmarePush });
+
+const saveNightmareSettings = (settings) => {
+  batchSettings.nightmare = normalizeNightmareSettings(settings);
+  try {
+    localStorage.setItem("batchSettings", JSON.stringify(batchSettings));
+  } catch (error) {
+    message.warning(`保存十殿配置失败：${error.message}`);
+  }
+};
+const refreshNightmareTeamStatus = async (team) => {
+  if (nightmareTeamStatuses[team.id]?.loading) return;
+  nightmareTeamStatuses[team.id] = { loading: true };
+  try {
+    nightmareTeamStatuses[team.id] = await nightmareTeamStatus(team);
+  } catch (error) {
+    nightmareTeamStatuses[team.id] = { error: error.message };
+  }
+};
+const executeNightmareTeam = (team) => {
+  showNightmareConfig.value = false;
+  return nightmareChallenge(team);
+};
+const createNightmareTeam = async (team) => {
+  if (await nightmarePrepareTeam(team)) await refreshNightmareTeamStatus(team);
+};
+const disbandNightmareTeam = async (team) => {
+  if (await nightmareDisbandTeam(team)) await refreshNightmareTeamStatus(team);
+};
+
 const tasksCampChallenge = createTasksCampChallenge(createTaskDeps());
 const { batchCampChallenge, batchCampChallengePet, batchCampClaimTasks } =
   tasksCampChallenge;
@@ -6933,6 +7024,7 @@ const onFootballPickChange = async (val) => {
 
 // 任务函数映射表（替代 eval 的安全方案）
 const taskFunctionMap = {
+  nightmareCharmPurchase,
   batchApexClaimTasks,
   batchApexVote,
   // HangUp tasks

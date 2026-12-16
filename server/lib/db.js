@@ -1,12 +1,13 @@
 import Database from 'better-sqlite3';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
+import { initializeOwnerStorage } from './ownerStorage.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DB_PATH = process.env.XYZW_DB_PATH || path.join(__dirname, '..', 'data', 'xyzw.db');
 
-import fs from 'fs';
 const dataDir = path.dirname(DB_PATH);
 if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -14,6 +15,21 @@ if (!fs.existsSync(dataDir)) {
 
 const sqlite = new Database(DB_PATH);
 sqlite.pragma('journal_mode = WAL');
+
+initializeOwnerStorage(sqlite, () => {
+  if (sqlite.memory) return;
+  const backupPath = `${path.resolve(DB_PATH)}.pre-owner-storage-${crypto.randomUUID()}.db`;
+  fs.closeSync(fs.openSync(backupPath, 'wx', 0o600));
+  try {
+    sqlite.prepare('VACUUM INTO ?').run(backupPath);
+    const backup = fs.openSync(backupPath, 'r+');
+    try { fs.fsyncSync(backup); } finally { fs.closeSync(backup); }
+  } catch (error) {
+    fs.rmSync(backupPath, { force: true });
+    throw error;
+  }
+  console.info(`[db] 已备份账号隔离迁移前的数据库 ${backupPath}`);
+});
 
 sqlite.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -52,18 +68,6 @@ sqlite.exec(`
     updated_at TEXT
   );
 
-  CREATE TABLE IF NOT EXISTS kv (
-    key TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL DEFAULT '',
-    value TEXT
-  );
-
-  CREATE TABLE IF NOT EXISTS bin_data (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL DEFAULT '',
-    data BLOB
-  );
-
   CREATE TABLE IF NOT EXISTS scheduled_tasks (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL DEFAULT '',
@@ -78,6 +82,17 @@ sqlite.exec(`
     created_at TEXT NOT NULL,
     updated_at TEXT
   );
+
+  CREATE TABLE IF NOT EXISTS scheduled_run_queue (
+    sequence INTEGER PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    run_id TEXT NOT NULL UNIQUE,
+    source TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'queued'
+  );
+  CREATE INDEX IF NOT EXISTS idx_scheduled_run_queue_owner ON scheduled_run_queue(user_id, sequence);
+  CREATE INDEX IF NOT EXISTS idx_scheduled_run_queue_task ON scheduled_run_queue(user_id, task_id, sequence);
 `);
 
 function hashPassword(password, salt) {
@@ -86,13 +101,9 @@ function hashPassword(password, salt) {
 
 try { sqlite.exec('ALTER TABLE tokens ADD COLUMN user_id TEXT NOT NULL DEFAULT ""'); } catch {}
 try { sqlite.exec('ALTER TABLE token_groups ADD COLUMN user_id TEXT NOT NULL DEFAULT ""'); } catch {}
-try { sqlite.exec('ALTER TABLE kv ADD COLUMN user_id TEXT NOT NULL DEFAULT ""'); } catch {}
-try { sqlite.exec('ALTER TABLE bin_data ADD COLUMN user_id TEXT NOT NULL DEFAULT ""'); } catch {}
 
 try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens(user_id)'); } catch {}
 try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_groups_user ON token_groups(user_id)'); } catch {}
-try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_kv_user ON kv(user_id)'); } catch {}
-try { sqlite.exec('CREATE INDEX IF NOT EXISTS idx_bin_user ON bin_data(user_id)'); } catch {}
 
 export const db = {
   createUser(username, password) {
@@ -206,8 +217,11 @@ export const db = {
     try { return JSON.parse(row.value); } catch { return row.value; }
   },
 
-  setKV(key, value, userId) {
+  setKV(key, value, userId, { ifAbsent = false } = {}) {
     const v = typeof value === 'string' ? value : JSON.stringify(value);
+    if (ifAbsent) {
+      return sqlite.prepare('INSERT INTO kv (key, user_id, value) VALUES (?, ?, ?) ON CONFLICT(user_id, key) DO NOTHING').run(key, userId, v).changes === 1;
+    }
     sqlite.prepare('INSERT OR REPLACE INTO kv (key, user_id, value) VALUES (?, ?, ?)').run(key, userId, v);
   },
 
@@ -304,6 +318,32 @@ export const db = {
 
   removeScheduledTask(id, userId) {
     sqlite.prepare('DELETE FROM scheduled_tasks WHERE id = ? AND user_id = ?').run(id, userId);
+  },
+
+  scheduledRunTransaction(callback) {
+    return sqlite.transaction(callback).immediate();
+  },
+
+  enqueueScheduledRun(userId, taskId, runId, source) {
+    sqlite.prepare('INSERT INTO scheduled_run_queue (user_id, task_id, run_id, source) VALUES (?, ?, ?, ?)').run(userId, taskId, runId, source);
+  },
+
+  listScheduledRunQueue(userId, taskId) {
+    const columns = 'task_id AS taskId, run_id AS runId, source, state';
+    if (taskId === undefined) return sqlite.prepare(`SELECT ${columns} FROM scheduled_run_queue WHERE user_id = ? ORDER BY sequence`).all(userId);
+    return sqlite.prepare(`SELECT ${columns} FROM scheduled_run_queue WHERE user_id = ? AND task_id = ? ORDER BY sequence`).all(userId, taskId);
+  },
+
+  nextScheduledRun(userId) {
+    return sqlite.prepare('SELECT task_id AS taskId, run_id AS runId, source, state FROM scheduled_run_queue WHERE user_id = ? ORDER BY sequence LIMIT 1').get(userId);
+  },
+
+  startScheduledRun(userId, runId) {
+    sqlite.prepare("UPDATE scheduled_run_queue SET state = 'running' WHERE user_id = ? AND run_id = ?").run(userId, runId);
+  },
+
+  removeScheduledRunFromQueue(userId, runId) {
+    sqlite.prepare('DELETE FROM scheduled_run_queue WHERE user_id = ? AND run_id = ?').run(userId, runId);
   },
 };
 

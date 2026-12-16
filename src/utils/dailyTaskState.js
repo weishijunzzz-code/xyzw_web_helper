@@ -161,7 +161,8 @@ export async function loadDailyTaskConfig(fetchConfig = globalThis.fetch) {
     cache: "no-cache",
     signal: AbortSignal.timeout(15000),
   });
-  if (!versionResponse.ok) throw new Error("官方任务版本信息读取失败");
+  if (!versionResponse.ok)
+    throw Object.assign(new Error("官方任务版本信息读取失败"), { status: versionResponse.status });
   const { version } = (await versionResponse.json()) ?? {};
   if (typeof version !== "string" || !/^[\w-]+$/.test(version))
     throw new Error("CDN 未提供有效的任务配置版本");
@@ -171,7 +172,8 @@ export async function loadDailyTaskConfig(fetchConfig = globalThis.fetch) {
         `${CDN_BASE}/${version}/config.json`,
         { signal: AbortSignal.timeout(30000) },
       );
-      if (!response.ok) throw new Error("官方任务配置读取失败");
+      if (!response.ok)
+        throw Object.assign(new Error("官方任务配置读取失败"), { status: response.status });
       const config = await response.json();
       return validateDailyTaskConfig(config);
     })();

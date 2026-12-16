@@ -29,6 +29,7 @@ const errorCodeMap = {
   700020: "已经领取过这个任务",
   12400000: "挂机奖励领取过于频繁",
   2300250: "俱乐部BOSS今日攻打次数已用完",
+  2600040: "已经选择过上阵咸将了",
   400010: "物品数量不足",
   7900023: "已达到使用次数上限",
   12300040: "没有空格子了",
@@ -61,8 +62,11 @@ import { responseToCommandMap } from "../../src/utils/commandResponseMap.js";
 
 export { CommandRegistry };
 
+const SCHEDULED_QUEUE_TIMEOUT_MS = 60000;
+const notSent = message => Object.assign(new Error(message), { requestSent: false });
+
 export class XyzwWebSocketClient {
-  constructor({ url, utils, heartbeatMs = 5000 }) {
+  constructor({ url, utils, heartbeatMs = 5000, commandPacer }) {
     this.url = url;
     this.utils = utils;
     this.enc = this.utils?.getEnc ? this.utils.getEnc("auto") : undefined;
@@ -73,7 +77,9 @@ export class XyzwWebSocketClient {
     this.sendQueue = [];
     this.sendQueueTimer = null;
     this.heartbeatTimer = null;
+    this.heartbeatStartTimer = null;
     this.heartbeatInterval = heartbeatMs;
+    this.commandPacer = commandPacer;
     this.sendCache = $CacheManager.getCache(this.url, { timeout: 1000 });
 
     this.dialogStatus = false;
@@ -93,12 +99,18 @@ export class XyzwWebSocketClient {
     this.registry = registry;
   }
 
+  setScheduledCommandPacer(pacer) {
+    this.commandPacer = pacer;
+  }
+
   init() {
     wsLogger.info(`连接: ${this.url.split("?")[0]}`);
 
-    this.socket = new WebSocket(this.url);
+    const socket = new WebSocket(this.url);
+    this.socket = socket;
 
     this.socket.on('open', () => {
+      if (this.commandPacer && this.socket !== socket) return;
       wsLogger.info("连接成功");
       this.connected = true;
       this._setupHeartbeat();
@@ -107,6 +119,7 @@ export class XyzwWebSocketClient {
     });
 
     this.socket.on('message', (data) => {
+      if (this.commandPacer && this.socket !== socket) return;
       try {
         let packet;
         if (data instanceof Buffer || data instanceof ArrayBuffer) {
@@ -152,18 +165,22 @@ export class XyzwWebSocketClient {
     });
 
     this.socket.on('close', (code, reason) => {
+      if (this.commandPacer && this.socket !== socket) return;
       const reasonStr = reason ? reason.toString() : '';
       wsLogger.info(`WebSocket 连接关闭: ${code} ${reasonStr}`);
       this.connected = false;
       this._clearTimers();
+      this._cancelScheduledRequests();
       if (this.onDisconnect) this.onDisconnect({ code, reason: reasonStr });
       $CacheManager.delCache(this.url);
     });
 
     this.socket.on('error', (error) => {
+      if (this.commandPacer && this.socket !== socket) return;
       wsLogger.error("WebSocket 错误:", error.message);
       this.connected = false;
       this._clearTimers();
+      this._cancelScheduledRequests();
       if (this.onError) this.onError(error);
     });
   }
@@ -233,6 +250,7 @@ export class XyzwWebSocketClient {
     }
     this.connected = false;
     this._clearTimers();
+    this._cancelScheduledRequests();
   }
 
   async debounceSend(cmd, ...args) {
@@ -246,6 +264,7 @@ export class XyzwWebSocketClient {
 
   send(cmd, params = {}, options = {}) {
     if (!this.connected) {
+      if (this.commandPacer) throw notSent(`连接已关闭，未发送: ${cmd}`);
       wsLogger.warn(`WebSocket 未连接，消息已入队: ${cmd}`);
       if (!this.dialogStatus && !this.isReconnecting) {
         this.dialogStatus = true;
@@ -259,28 +278,64 @@ export class XyzwWebSocketClient {
 
     const task = {
       cmd, params, seq: assignedSeq,
+      awaitsResponse: options.awaitsResponse,
       respKey: options.respKey || cmd,
       sleep: options.sleep || 0,
+      validateBeforeSend: options.validateBeforeSend,
       onSent: options.onSent,
+      onError: options.onError,
+      expiresAt: this.commandPacer && cmd !== "heart_beat" ? this.commandPacer.now() + SCHEDULED_QUEUE_TIMEOUT_MS : null,
     };
     this.sendQueue.push(task);
     return task;
   }
 
-  sendWithPromise(cmd, params = {}, timeoutMs = 5000) {
+  sendWithPromise(cmd, params = {}, timeoutMs = 5000, { validateBeforeSend } = {}) {
     return new Promise((resolve, reject) => {
       if (!this.connected && !this.socket) {
-        return reject(new Error("WebSocket 连接已关闭"));
+        return reject(notSent("WebSocket 连接已关闭"));
       }
       const requestSeq = ++this.seq;
-      this.promises[requestSeq] = { resolve, reject, originalCmd: cmd };
-      setTimeout(() => {
-        if (this.promises[requestSeq]) {
-          delete this.promises[requestSeq];
-          reject(new Error(`请求超时: ${cmd} (${timeoutMs}ms)`));
-        }
-      }, timeoutMs);
-      this.send(cmd, params, { seq: requestSeq });
+      const responseTimeout = () => {
+        this.commandPacer?.responseTimedOut?.();
+        this._rejectRequest(requestSeq, new Error(`请求超时: ${cmd} (${timeoutMs}ms)`));
+      };
+      const paced = Boolean(this.commandPacer);
+      const pending = {
+        resolve, reject, originalCmd: cmd, sent: !paced,
+        timer: paced
+          ? setTimeout(() => this._rejectRequest(requestSeq, notSent(`排队超时，未发送: ${cmd}`)), SCHEDULED_QUEUE_TIMEOUT_MS)
+          : setTimeout(responseTimeout, timeoutMs),
+      };
+      this.promises[requestSeq] = pending;
+      try {
+        this.send(cmd, params, { seq: requestSeq, awaitsResponse: true, validateBeforeSend, onSent: paced ? () => {
+          if (this.promises[requestSeq] !== pending) return;
+          clearTimeout(pending.timer);
+          pending.timer = setTimeout(responseTimeout, timeoutMs);
+        } : undefined });
+      } catch (error) {
+        this._rejectRequest(requestSeq, error);
+      }
+    });
+  }
+
+  sendQueued(cmd, params, { validateBeforeSend } = {}) {
+    return new Promise((resolve, reject) => {
+      const settle = callback => value => {
+        clearTimeout(timer);
+        callback(value);
+      };
+      const timer = setTimeout(() => {
+        task.cancelled = true;
+        reject(notSent(`排队超时，未发送: ${cmd}`));
+      }, SCHEDULED_QUEUE_TIMEOUT_MS);
+      let task;
+      try {
+        task = this.send(cmd, params, { validateBeforeSend, onSent: settle(resolve), onError: settle(reject) });
+      } catch (error) {
+        settle(reject)(error);
+      }
     });
   }
 
@@ -294,7 +349,7 @@ export class XyzwWebSocketClient {
   claimDailyReward(rewardId = 0) { return this.sendWithPromise("task_claimdailyreward", { rewardId }); }
 
   _setupHeartbeat() {
-    setTimeout(() => {
+    this.heartbeatStartTimer = setTimeout(() => {
       if (this.connected && this.socket?.readyState === WebSocket.OPEN) {
         this.sendHeartbeat();
       }
@@ -311,16 +366,31 @@ export class XyzwWebSocketClient {
     this.sendQueueTimer = setInterval(async () => {
       if (!this.sendQueue.length) return;
       if (!this.connected || this.socket?.readyState !== WebSocket.OPEN) return;
-      const task = this.sendQueue.shift();
-      if (!task) return;
+      const index = this.commandPacer && !this.commandPacer.canSend()
+        ? this.sendQueue.findIndex(task => task.cmd === "heart_beat") : 0;
+      if (index < 0) return;
+      const [task] = this.sendQueue.splice(index, 1);
+      const pending = this.promises[task.seq];
+      if (task.cancelled || (task.awaitsResponse && !pending)) return;
+      if (task.expiresAt != null && this.commandPacer.now() >= task.expiresAt) {
+        const error = notSent(`排队超时，未发送: ${task.cmd}`);
+        if (task.awaitsResponse) this._rejectRequest(task.seq, error);
+        else task.onError?.(error);
+        return;
+      }
+      let attemptedSend = false;
       try {
+        task.validateBeforeSend?.();
         const raw = this.registry.build(task.cmd, this.ack, task.seq, task.params);
         if (raw && raw.cmd !== "_sys/ack") {
           const decodedBody = this.decodeBodyForLog(raw.body);
           wsLogger.info("发送报文", { cmd: raw.cmd, ack: raw.ack ?? 0, seq: raw.seq ?? 0 });
         }
         const bin = this.registry.encodePacket(raw);
+        attemptedSend = true;
+        if (pending) pending.sent = true;
         this.socket?.send(bin);
+        if (task.cmd !== "heart_beat") this.commandPacer?.sent();
         if (task.onSent) {
           try {
             task.onSent({ respKey: task.respKey, cmd: task.cmd, seq: raw?.seq ?? task.seq, ack: raw?.ack ?? this.ack, time: raw?.time ?? Date.now() });
@@ -329,37 +399,46 @@ export class XyzwWebSocketClient {
         if (task.sleep) await new Promise(r => setTimeout(r, task.sleep));
       } catch (error) {
         wsLogger.error(`发送消息失败: ${task.cmd}`, error.message);
+        if (this.commandPacer || (!attemptedSend && task.validateBeforeSend)) {
+          if (!attemptedSend) error.requestSent = false;
+          if (task.awaitsResponse) this._rejectRequest(task.seq, error);
+          else task.onError?.(error);
+        }
       }
     }, 50);
   }
 
   _handlePromiseResponse(packet) {
-    if (packet.resp !== undefined && this.promises[packet.resp]) {
-      const promiseData = this.promises[packet.resp];
-      delete this.promises[packet.resp];
+    if (Number(packet.code) === 200400) this.commandPacer?.limited();
+    const responseId = packet.resp;
+    const hasSequence = typeof responseId === 'number' || (typeof responseId === 'string' && /^\d+$/.test(responseId));
+    if (hasSequence) {
+      const promiseData = this.promises[responseId];
+      if (!promiseData?.sent) return;
+      clearTimeout(promiseData.timer);
+      delete this.promises[responseId];
       const responseBody = packet.rawData !== undefined ? packet.rawData
         : packet.decodedBody !== undefined ? packet.decodedBody : packet.body;
       if (packet.code === 0 || packet.code === undefined) {
         promiseData.resolve(responseBody || packet);
       } else {
         const errorDesc = errorCodeMap[packet.code] || packet.hint || "未知错误";
-        promiseData.reject(new Error(`服务器错误: ${packet.code} - ${errorDesc}`));
+        promiseData.reject(Object.assign(new Error(`服务器错误: ${packet.code} - ${errorDesc}`), { serverErrorCode: packet.code }));
       }
       return;
     }
 
-    const cmd = packet.cmd;
+    const cmd = packet.cmd || (typeof responseId === 'string' ? responseId : undefined);
     if (!cmd) return;
     const respCmdKey = typeof cmd === "string" ? cmd.toLowerCase() : cmd;
-
-    const responseToCommandMap = commandResponseMap;
 
     let originalCmds = responseToCommandMap[respCmdKey];
     if (!originalCmds) originalCmds = [respCmdKey];
     else if (typeof originalCmds === "string") originalCmds = [originalCmds];
 
     for (const [requestId, promiseData] of Object.entries(this.promises)) {
-      if (originalCmds.includes(promiseData.originalCmd)) {
+      if (promiseData.sent && originalCmds.includes(promiseData.originalCmd.toLowerCase())) {
+        clearTimeout(promiseData.timer);
         delete this.promises[requestId];
         const responseBody = packet.rawData !== undefined ? packet.rawData
           : packet.decodedBody !== undefined ? packet.decodedBody : packet.body;
@@ -370,14 +449,35 @@ export class XyzwWebSocketClient {
           promiseData.resolve(responseBody || packet);
         } else {
           const errorDesc = errorCodeMap[packet.code] || packet.hint || "未知错误";
-          promiseData.reject(new Error(`服务器错误: ${packet.code} - ${errorDesc}`));
+          promiseData.reject(Object.assign(new Error(`服务器错误: ${packet.code} - ${errorDesc}`), { serverErrorCode: packet.code }));
         }
         break;
       }
     }
   }
 
+  _rejectRequest(seq, error) {
+    const pending = this.promises[seq];
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    delete this.promises[seq];
+    pending.reject(error);
+  }
+
+  _cancelScheduledRequests() {
+    if (!this.commandPacer) return;
+    for (const [seq, pending] of Object.entries(this.promises)) {
+      const error = pending.sent
+        ? new Error(`连接已断开，结果未确认: ${pending.originalCmd}`)
+        : notSent(`连接已断开，未发送: ${pending.originalCmd}`);
+      this._rejectRequest(seq, error);
+    }
+    for (const task of this.sendQueue) task.onError?.(notSent(`连接已断开，未发送: ${task.cmd}`));
+    this.sendQueue.length = 0;
+  }
+
   _clearTimers() {
+    if (this.heartbeatStartTimer) { clearTimeout(this.heartbeatStartTimer); this.heartbeatStartTimer = null; }
     if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
     if (this.sendQueueTimer) { clearInterval(this.sendQueueTimer); this.sendQueueTimer = null; }
   }

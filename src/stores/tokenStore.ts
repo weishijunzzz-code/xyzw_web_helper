@@ -3,12 +3,15 @@ import { useLocalStorage } from "@vueuse/core";
 import { defineStore } from "pinia";
 
 import { computed, ref } from "vue";
+import { tokenApi } from "@/api/serverApi";
 import useIndexedDB from "@/hooks/useIndexedDB";
 import router from "@/router";
 import { g_utils } from "@/utils/bonProtocol";
+import { isGameAccountReserved } from "@/utils/gameAccountLease";
 
 import { gameLogger, tokenLogger, wsLogger } from "@/utils/logger";
 import { generateRandomSeed } from "@/utils/randomSeed";
+import { isNativeGameApp } from "@/utils/runtimePlatform";
 import {
   scheduleAuthUserRequest,
   setAuthUserRateLimiterCallback,
@@ -309,14 +312,19 @@ export const useTokenStore = defineStore("tokens", () => {
     return true;
   };
 
-  const selectToken = (tokenId: string, forceReconnect = false) => {
+  const selectTokenOnly = (tokenId: string) => {
     const token = gameTokens.value.find((t) => t.id === tokenId);
-    if (!token) {
-      return null;
-    }
+    if (!token) return null;
+    selectedTokenId.value = tokenId;
+    return token;
+  };
 
-    // 检查是否已经是当前选中的token
+  const selectToken = (tokenId: string, forceReconnect = false) => {
     const isAlreadySelected = selectedTokenId.value === tokenId;
+    const token = selectTokenOnly(tokenId);
+    if (!token) return null;
+    if (isNativeGameApp() && isGameAccountReserved(tokenId)) return token;
+
     const existingConnection = wsConnections.value[tokenId];
     const isConnected = existingConnection?.status === "connected";
     const isConnecting = existingConnection?.status === "connecting";
@@ -327,9 +335,6 @@ export const useTokenStore = defineStore("tokens", () => {
       isConnecting,
       forceReconnect,
     });
-
-    // 更新选中状态
-    selectedTokenId.value = tokenId;
 
     // 更新最后使用时间
     updateToken(tokenId, { lastUsed: new Date().toISOString() });
@@ -504,7 +509,7 @@ export const useTokenStore = defineStore("tokens", () => {
       if (!localStorage.getItem("auth_token")) return;
       const t = gameTokens.value.find((item) => item.id === tokenId);
       if (!t?.token) return;
-      await tokenApi.importTokens([
+      const imported = await tokenApi.importTokens([
         {
           id: t.id,
           name: t.name,
@@ -516,6 +521,7 @@ export const useTokenStore = defineStore("tokens", () => {
           sourceUrl: t.sourceUrl || null,
         },
       ]);
+      if (imported?.imported !== 1) throw new Error(imported?.results?.[0]?.error || "账号同步失败");
       if (refreshedBin) {
         await tokenApi.uploadBin(t.id, refreshedBin);
       }
@@ -845,6 +851,8 @@ export const useTokenStore = defineStore("tokens", () => {
     base64Token: string,
     customWsUrl = null,
   ) => {
+    const claimedByGame = () => isNativeGameApp() && isGameAccountReserved(tokenId);
+    if (claimedByGame()) return null;
     wsLogger.info(`开始创建连接: ${tokenId}`);
 
     // 1. 获取连接锁，防止竞态条件
@@ -855,6 +863,10 @@ export const useTokenStore = defineStore("tokens", () => {
     }
 
     try {
+      if (claimedByGame()) {
+        releaseConnectionLock(tokenId, "connect");
+        return null;
+      }
       // 2. 检查跨标签页连接状态
       const crossTabState = checkCrossTabConnection(tokenId);
       if (crossTabState) {
@@ -871,6 +883,11 @@ export const useTokenStore = defineStore("tokens", () => {
       if (wsConnections.value[tokenId]) {
         wsLogger.debug(`优雅关闭现有连接: ${tokenId}`);
         await closeWebSocketConnectionAsync(tokenId, true);
+      }
+      if (claimedByGame()) {
+        updateCrossTabConnectionState(tokenId, "disconnected");
+        releaseConnectionLock(tokenId, "connect");
+        return null;
       }
 
       // 5. 解析token
@@ -1085,12 +1102,10 @@ export const useTokenStore = defineStore("tokens", () => {
     }
   };
 
-  // 同步版本的关闭连接（保持向后兼容）
-  const closeWebSocketConnection = (tokenId: string) => {
+  const closeWebSocketConnection = (tokenId: string) =>
     closeWebSocketConnectionAsync(tokenId).catch((error) => {
       wsLogger.error(`关闭连接异步操作失败 [${tokenId}]:`, error);
     });
-  };
 
   const getWebSocketStatus = (tokenId: string) => {
     return wsConnections.value[tokenId]?.status || "disconnected";
@@ -1781,6 +1796,7 @@ export const useTokenStore = defineStore("tokens", () => {
     updateToken,
     removeToken,
     selectToken,
+    selectTokenOnly,
 
     // Base64解析方法
     parseBase64Token,

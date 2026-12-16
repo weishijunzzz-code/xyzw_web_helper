@@ -2,6 +2,7 @@ import { createRouter, createWebHistory } from "vue-router";
 import * as autoRoutes from "vue-router/auto-routes";
 import { useTokenStore } from "@/stores/tokenStore";
 import { isNowInLegionWarTime } from "@/utils/clubBattleUtils";
+import { isNativeGameApp } from "@/utils/runtimePlatform";
 
 // 安全的动态导入包装器，处理 chunk 加载失败
 const safeImport = (importFn) => {
@@ -39,13 +40,13 @@ const my_routes = [
   {
     path: "/game",
     name: "GamePlayer",
-    component: () => import("@/views/GamePlayer.vue"),
+    component: () => isNativeGameApp() ? Promise.resolve({ render: () => null }) : import("@/views/GamePlayer.vue"),
     meta: {
       title: "游戏",
       requiresToken: true,
     },
     props: (route) => ({
-      bin_id: route.query.bin_id,
+      binId: typeof route.query.bin_id === "string" ? route.query.bin_id : route.query.bin_id === undefined ? undefined : "",
     }),
   },
   {
@@ -370,9 +371,15 @@ const pcToMobileRouteMap = {
 // 导航守卫
 router.beforeEach((to, from, next) => {
   const tokenStore = useTokenStore();
+  const nativeGame = isNativeGameApp();
 
   // 设置页面标题
   document.title = to.meta.title ? `${to.meta.title} - XYZW 游戏管理系统` : 'XYZW 游戏管理系统'
+
+  if (nativeGame && to.path === '/') {
+    next({ path: tokenStore.hasTokens ? '/mobile/dashboard' : '/mobile/tokens', query: to.query, hash: to.hash })
+    return
+  }
 
   // 移动端路由检查
   if (to.path.startsWith('/mobile')) {
@@ -392,7 +399,7 @@ router.beforeEach((to, from, next) => {
   }
 
   // 移动端设备访问PC端路由时，自动重定向到移动端对应路由
-  if (isMobileDevice() && (to.path.startsWith('/admin') || to.name === 'TokenImport')) {
+  if ((nativeGame || isMobileDevice()) && (to.path.startsWith('/admin') || to.name === 'TokenImport')) {
     const mobileRoute = pcToMobileRouteMap[to.name]
     if (mobileRoute) {
       next({ path: mobileRoute, query: to.query, hash: to.hash })
@@ -408,7 +415,7 @@ router.beforeEach((to, from, next) => {
 
   // 检查是否需要Token
   if (to.meta.requiresToken && !tokenStore.hasTokens) {
-    next('/tokens')
+    next(nativeGame ? '/mobile/tokens' : '/tokens')
   } else if (to.path === '/' && tokenStore.hasTokens) {
     // 首页重定向逻辑 - 根据设备类型跳转
     if (isMobileDevice()) {

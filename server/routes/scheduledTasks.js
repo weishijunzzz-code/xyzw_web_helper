@@ -1,9 +1,10 @@
 import { Cron } from 'croner';
 import { Router } from 'express';
-import { createRun, getRun, listRuns, prepareRetry, saveRun } from '../lib/executionHistory.js';
-import { persistedResult } from '../lib/executionResults.js';
+import { getRun, listRuns, prepareRetry } from '../lib/executionHistory.js';
 import { gameLogger } from '../lib/logger.js';
+import { createScheduledRunQueue, executeAndPersistRun } from '../lib/scheduledRunQueue.js';
 import { executeScheduledTask } from '../lib/taskExecutor.js';
+import { validateOwnedTokenIds } from './accountOwnership.js';
 
 const cronJobs = new Map();
 const scheduleErrors = new Map();
@@ -17,26 +18,12 @@ export function scheduleInfo(task) {
   } catch { return { nextRunAt: null, nextRunReason: '调度时间计算失败' }; }
 }
 
-// Both trigger paths persist the same outcome before notifying clients.
-export async function executeTaskAndPersist(task, userId, db, gameManager, execute = executeScheduledTask, suppliedRun = null) {
-  task = structuredClone(task);
-  const run = suppliedRun || createRun(db, userId, task);
-  task = structuredClone(run.snapshot);
-  let lastResult;
-  try { lastResult = persistedResult(await execute(task, userId, db, gameManager)); }
-  catch (error) { lastResult = { version: 2, status: 'error', success: false, error: error.message }; }
-  lastResult.runId = run.id;
-  run.state = 'finished'; run.finishedAt = new Date().toISOString(); run.result = lastResult;
-  saveRun(db, userId, run);
-  // A retry is independent: retain the original plan's last result and original failure details.
-  if (!run.parentRunId) db.updateScheduledTask(task.id, { lastRun: run.finishedAt, lastResult }, userId);
-  gameLogger.info(`[云端任务] 结束: ${task.name}, 状态: ${lastResult.status}`);
-  try { gameManager.push?.taskComplete?.(null, task.name, { taskId: task.id, status: lastResult.status, runId: run.id, persisted: true }); }
-  catch (error) { gameLogger.warn(`结果已保存，完成通知发送失败: ${error.message}`); }
-  return lastResult;
+export function executeTaskAndPersist(task, userId, db, gameManager, execute = executeScheduledTask, suppliedRun = null) {
+  return executeAndPersistRun(task, userId, db, gameManager, execute, suppliedRun);
 }
 
 function isValidCron(expr) {
+  if (typeof expr !== 'string' || !expr.trim()) return false;
   try {
     // croner 支持 L, ?, W 等扩展语法
     new Cron(expr, { maxRuns: 0 });
@@ -45,12 +32,48 @@ function isValidCron(expr) {
     return false;
   }
 }
-
-export function scheduledTaskRoutes(db, gameManager) {
+export function scheduledTaskRoutes(db, gameManager, {
+  execute = executeScheduledTask,
+  createCron = (expression, handler) => new Cron(expression, { timezone: 'Asia/Shanghai' }, handler),
+} = {}) {
   const r = Router();
+  const queue = createScheduledRunQueue(db, gameManager, execute);
+
+  const findTask = (userId, id) => db.getAllScheduledTasks(userId).find(task => task.id === id);
+
+  function register({ id, cron, enabled }, userId) {
+    cancelJob(id);
+    if (!enabled) return;
+    if (!isValidCron(cron)) {
+      scheduleErrors.set(id, 'Cron 表达式无效');
+      return;
+    }
+    try {
+      const job = createCron(cron, () => {
+        try {
+          // Cron enqueues each tick independently of the work already running.
+          const current = findTask(userId, id);
+          if (current?.enabled) queue.submit(userId, current, { source: 'cron' });
+        } catch (error) {
+          gameLogger.error(`定时执行入队失败: ${id}, ${error.message}`);
+        }
+      });
+      cronJobs.set(id, job);
+    } catch (error) {
+      scheduleErrors.set(id, '调度建立失败');
+      gameLogger.error(`创建定时调度失败: ${id}, ${error.message}`);
+    }
+  }
 
   r.get('/', (req, res) => {
-    res.json(db.getAllScheduledTasks(req.userId).map(task => ({ ...task, ...scheduleInfo(task) })));
+    const activeByTask = new Map();
+    for (const entry of db.listScheduledRunQueue(req.userId)) {
+      if (!activeByTask.has(entry.taskId)) activeByTask.set(entry.taskId, entry);
+    }
+    res.json(db.getAllScheduledTasks(req.userId).map(task => {
+      const active = activeByTask.get(task.id);
+      return { ...task, ...scheduleInfo(task), activeRunId: active?.runId ?? null, activeRunState: active?.state ?? null };
+    }));
   });
 
   r.post('/', (req, res) => {
@@ -59,96 +82,85 @@ export function scheduledTaskRoutes(db, gameManager) {
     if (!isValidCron(cronExpr)) return res.status(400).json({ error: `invalid cron expression: "${cronExpr}"` });
     const id = 'sched_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
     if (settings?.executionMode && !['account', 'task'].includes(settings.executionMode)) return res.status(400).json({ error: 'invalid execution mode' });
+    const invalidAccounts = validateOwnedTokenIds(db, req.userId, tokenIds === undefined ? [] : tokenIds);
+    if (invalidAccounts) return res.status(invalidAccounts.status).json({ error: invalidAccounts.error });
     const task = { id, name: name || '', cron: cronExpr, taskType: taskType || 'batch_daily', tokenIds: tokenIds || [], settings: { ...settings, executionMode: settings?.executionMode || 'account' }, enabled: enabled !== false };
     db.addScheduledTask(task, req.userId);
-    if (task.enabled) {
-      scheduleJob(id, cronExpr, req.userId, db, gameManager);
-    }
+    register(task, req.userId);
     res.json({ ...task, createdAt: new Date().toISOString() });
   });
 
   r.put('/:id', (req, res) => {
     const { id } = req.params;
+    if (!findTask(req.userId, id)) return res.status(404).json({ error: 'not found' });
     if (req.body.settings?.executionMode && !['account', 'task'].includes(req.body.settings.executionMode)) return res.status(400).json({ error: 'invalid execution mode' });
-    db.updateScheduledTask(id, req.body, req.userId);
-    cancelJob(id);
-    const tasks = db.getAllScheduledTasks(req.userId);
-    const task = tasks.find(t => t.id === id);
-    if (task?.enabled && task.cron) {
-      scheduleJob(id, task.cron, req.userId, db, gameManager);
+    if (req.body.cron !== undefined && !isValidCron(req.body.cron)) return res.status(400).json({ error: 'invalid cron expression' });
+    if (req.body.tokenIds !== undefined) {
+      const invalidAccounts = validateOwnedTokenIds(db, req.userId, req.body.tokenIds);
+      if (invalidAccounts) return res.status(invalidAccounts.status).json({ error: invalidAccounts.error });
     }
+    db.scheduledRunTransaction(() => {
+      db.updateScheduledTask(id, req.body, req.userId);
+      if (req.body.enabled !== undefined && !req.body.enabled) queue.cancelQueued(req.userId, id, true);
+    });
+    register(findTask(req.userId, id), req.userId);
     res.json({ ok: true });
   });
 
   r.delete('/:id', (req, res) => {
-    cancelJob(req.params.id);
-    db.removeScheduledTask(req.params.id, req.userId);
+    const { id } = req.params;
+    if (!findTask(req.userId, id)) return res.status(404).json({ error: 'not found' });
+    db.scheduledRunTransaction(() => {
+      queue.cancelQueued(req.userId, id);
+      db.removeScheduledTask(id, req.userId);
+    });
+    cancelJob(id);
     res.json({ ok: true });
   });
 
   r.get('/:id/runs', (req, res) => {
-    const tasks = db.getAllScheduledTasks(req.userId);
-    if (!tasks.some(task => task.id === req.params.id)) return res.status(404).json({ error: 'not found' });
+    if (!findTask(req.userId, req.params.id)) return res.status(404).json({ error: 'not found' });
     res.json(listRuns(db, req.userId, req.params.id, Math.max(0, Number(req.query.offset) || 0)));
   });
   r.get('/:id/runs/:runId', (req, res) => {
-    if (!db.getAllScheduledTasks(req.userId).some(task => task.id === req.params.id)) return res.status(404).json({ error: 'not found' });
+    if (!findTask(req.userId, req.params.id)) return res.status(404).json({ error: 'not found' });
     const run = getRun(db, req.userId, req.params.id, req.params.runId);
     if (!run) return res.status(404).json({ error: 'not found' });
     res.json(run);
   });
-  r.post('/:id/retry', async (req, res) => {
-    if (!db.getAllScheduledTasks(req.userId).some(task => task.id === req.params.id)) return res.status(404).json({ error: 'not found' });
+  r.post('/:id/retry', (req, res) => {
+    if (!findTask(req.userId, req.params.id)) return res.status(404).json({ error: 'not found' });
+    const parent = getRun(db, req.userId, req.params.id, req.body.runId);
+    let retryTask;
     try {
-      const parent = getRun(db, req.userId, req.params.id, req.body.runId);
-      const retryTask = prepareRetry(parent, req.body.selection);
-      const run = createRun(db, req.userId, retryTask, { parentRunId: parent.id, selection: retryTask.retrySelection });
-      res.json({ ok: true, status: 'started', runId: run.id, taskId: retryTask.id });
-      await executeTaskAndPersist(retryTask, req.userId, db, gameManager, executeScheduledTask, run);
+      retryTask = prepareRetry(parent, req.body.selection);
     } catch (error) {
-      if (!res.headersSent) res.status(400).json({ error: error.message });
-      else gameLogger.error(`补跑记录保存失败: ${error.message}`);
+      return res.status(400).json({ error: error.message });
     }
+    return submit(res, req.userId, retryTask, { source: 'retry', parentRunId: parent.id, selection: retryTask.retrySelection });
   });
 
-  r.post('/:id/run', async (req, res) => {
-    try {
-    const tasks = db.getAllScheduledTasks(req.userId);
-    const task = tasks.find(t => t.id === req.params.id);
+  r.post('/:id/run', (req, res) => {
+    const task = findTask(req.userId, req.params.id);
     if (!task) return res.status(404).json({ error: 'not found' });
-    // 任务执行可能持续数分钟，同步 await 会超过前端 30s 请求超时导致误报失败。
-    // 改为后台执行并立即返回；完成后与 cron 触发同口径写入 lastResult，进度通过实时日志/任务列表查看。
-    const snapshot = structuredClone(task);
-    const run = createRun(db, req.userId, snapshot);
-    res.json({ ok: true, status: 'started', taskId: task.id, name: task.name, runId: run.id });
-    await executeTaskAndPersist(snapshot, req.userId, db, gameManager, executeScheduledTask, run);
-    } catch (error) {
-      gameLogger.error(`执行记录保存失败: ${error.message}`);
-      if (!res.headersSent) res.status(500).json({ error: '无法建立执行记录，请稍后重试' });
-    }
+    return submit(res, req.userId, task, { source: 'manual' });
   });
 
-  initAllJobs(db, gameManager);
+  function submit(res, userId, task, options) {
+    try {
+      return res.json({ ok: true, taskId: task.id, name: task.name, ...queue.submit(userId, task, options) });
+    } catch (error) {
+      gameLogger.error(`执行入队失败: ${error.message}`);
+      return res.status(500).json({ error: '无法建立执行记录，请稍后重试' });
+    }
+  }
+
+  for (const user of db.getAllUsers?.() ?? []) {
+    for (const task of db.getAllScheduledTasks(user.id)) register(task, user.id);
+    queue.wake(user.id);
+  }
 
   return r;
-}
-
-function scheduleJob(taskId, cronExpr, userId, db, gameManager) {
-  cancelJob(taskId);
-  try {
-    const job = new Cron(cronExpr, { timezone: 'Asia/Shanghai' }, async () => {
-      const tasks = db.getAllScheduledTasks(userId);
-      const task = tasks.find(t => t.id === taskId);
-      if (!task || !task.enabled) return;
-      try { await executeTaskAndPersist(task, userId, db, gameManager); }
-      catch (error) { gameLogger.error(`定时执行记录保存失败: ${error.message}`); }
-    });
-    cronJobs.set(taskId, job);
-    scheduleErrors.delete(taskId);
-  } catch (e) {
-    scheduleErrors.set(taskId, "调度建立失败");
-    console.error(`Failed to schedule job ${taskId} with cron "${cronExpr}":`, e.message);
-  }
 }
 
 function cancelJob(taskId) {
@@ -157,18 +169,5 @@ function cancelJob(taskId) {
   if (job) {
     job.stop();
     cronJobs.delete(taskId);
-  }
-}
-
-function initAllJobs(db, gameManager) {
-  const users = db.getAllUsers ? db.getAllUsers() : [];
-  for (const user of users) {
-    const tasks = db.getAllScheduledTasks(user.id);
-    for (const task of tasks) {
-      if (task.enabled) {
-        if (isValidCron(task.cron)) scheduleJob(task.id, task.cron, user.id, db, gameManager);
-        else scheduleErrors.set(task.id, 'Cron 表达式无效');
-      }
-    }
   }
 }

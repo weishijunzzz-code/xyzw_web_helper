@@ -21,6 +21,15 @@
         </div>
       </div>
 
+      <section v-if="nativeGame && singleGameSession" class="retained-game-summary" aria-label="保留的游戏">
+        <div class="retained-game-identity">
+          <strong :title="singleGameSession.accountName">{{ singleGameSession.accountName }}</strong>
+          <span>{{ singleGameSession.status === 'loading' ? '游戏加载中' : singleGameSession.status === 'failed' ? '游戏加载失败' : '游戏已保留' }}</span>
+        </div>
+        <n-button type="primary" @click="resumeSingleGame(router)">继续游戏</n-button>
+        <n-button secondary @click="confirmCloseRetained">关闭游戏</n-button>
+      </section>
+
       <!-- 限流等待提示 -->
       <n-alert
         v-if="rateLimitWaiting"
@@ -208,7 +217,7 @@
                 secondary
                 type="warning"
                 :disabled="
-                multiGameSelectedTokenIds.size === 0 || isOpeningMultiGame
+                multiGameSelectedTokenIds.size === 0 || isOpeningMultiGame || openingGameTokenId !== null
               "
                 :loading="isOpeningMultiGame"
                 @click="openSelectedGames"
@@ -220,7 +229,7 @@
               </template>
               批量进入游戏（{{ multiGameSelectedTokenIds.size }}）
             </n-button>
-            <n-button quaternary @click="openGame">
+            <n-button quaternary :disabled="isOpeningMultiGame || openingGameTokenId !== null" @click="openGame()">
               <template #icon>
                 <n-icon>
                   <GameController />
@@ -472,6 +481,19 @@
             </template>
             <template #actions>
               <n-button
+                v-if="nativeGame"
+                type="primary"
+                secondary
+                size="large"
+                block
+                :aria-label="gameActionLabel(token)"
+                :loading="openingGameTokenId === token.id"
+                :disabled="isOpeningMultiGame || (openingGameTokenId !== null && openingGameTokenId !== token.id)"
+                @click.stop="openGame(token)"
+              >
+                {{ singleGameSession?.accountId === token.id ? '继续游戏' : '进入游戏' }}
+              </n-button>
+              <n-button
                 type="primary"
                 size="large"
                 block
@@ -617,6 +639,18 @@
 
               <!-- Actions -->
               <n-space>
+                <n-button
+                  v-if="nativeGame"
+                  size="small"
+                  type="primary"
+                  secondary
+                  :aria-label="gameActionLabel(token)"
+                  :loading="openingGameTokenId === token.id"
+                  :disabled="isOpeningMultiGame || (openingGameTokenId !== null && openingGameTokenId !== token.id)"
+                  @click.stop="openGame(token)"
+                >
+                  <template #icon><n-icon :component="GameController" aria-hidden="true" /></template>
+                </n-button>
                 <!-- 存储类型 -->
                 <n-tag
                   size="small"
@@ -823,13 +857,16 @@ import {
 import { $emit } from "@/stores/events/index.ts";
 import useIndexedDB from "@/hooks/useIndexedDB";
 import { useMobile } from "@/composables/useMobile";
+import { closeSingleGame, openSingleGame, resumeSingleGame, singleGameSession } from "@/composables/useSingleGameSession";
 import { restoreFullBackup, validateBackup } from "@/utils/fullBackup";
-import { prepareMultiGameLaunch } from "@/utils/gameLauncher";
+import { isGameAccountReserved } from "@/utils/gameAccountLease";
+import { prepareMultiGameLaunch, prepareSingleGameLaunch } from "@/utils/gameLauncher";
 import {
   pruneTokenSelection,
   selectAllTokenIds,
   toggleTokenSelection,
 } from "@/utils/gameSelection";
+import { isNativeGameApp } from "@/utils/runtimePlatform";
 import lz4 from "lz4js";
 const { getArrayBuffer, storeArrayBuffer, deleteArrayBuffer, clearAll } =
   useIndexedDB();
@@ -848,6 +885,7 @@ const message = useMessage();
 const dialog = useDialog();
 const tokenStore = useTokenStore();
 const { isMobile } = useMobile();
+const nativeGame = isNativeGameApp();
 
 // 限流等待状态
 const rateLimitWaiting = ref(false);
@@ -869,6 +907,7 @@ const viewMode = ref(localStorage.getItem("tokenViewMode") || "list");
 const dragIndex = ref(null);
 const multiGameSelectedTokenIds = ref(new Set());
 const isOpeningMultiGame = ref(false);
+const openingGameTokenId = ref(null);
 
 // 导入方式选项 - 用于移动端下拉选择
 const importMethodOptions = [
@@ -1298,6 +1337,10 @@ const selectToken = (token, forceReconnect = false) => {
   // 如果有备注正在编辑，保存备注并取消编辑
   if (editingRemark.value) {
     saveCurrentRemark();
+    return;
+  }
+  if (nativeGame && isGameAccountReserved(token.id)) {
+    message.warning("该账号已在游戏中，请先关闭游戏窗口。");
     return;
   }
 
@@ -2209,8 +2252,13 @@ function convertBinToLx(buf) {
 }
 
 async function openSelectedGames() {
-  if (selectedMultiGameTokens.value.length === 0 || isOpeningMultiGame.value) return;
-  const tokensToOpen = [...selectedMultiGameTokens.value];
+  if (selectedMultiGameTokens.value.length === 0 || isOpeningMultiGame.value || openingGameTokenId.value) return;
+  const tokensToOpen = selectedMultiGameTokens.value.filter(token => !nativeGame || !isGameAccountReserved(token.id));
+  if (!tokensToOpen.length) {
+    message.warning("请先关闭该账号保留的游戏，再进入多开。");
+    return;
+  }
+  if (tokensToOpen.length < selectedMultiGameTokens.value.length) message.warning("已跳过正在单开的账号。");
   isOpeningMultiGame.value = true;
   try {
     const { launch, failures } = await prepareMultiGameLaunch({
@@ -2237,44 +2285,84 @@ async function openSelectedGames() {
   }
 }
 
-const openGame = async () => {
-  const token = tokenStore.selectedToken;
+function gameActionLabel(token) {
+  return `${singleGameSession.value?.accountId === token.id ? '继续游戏' : '进入游戏'}：${token.name}`;
+}
+
+const openGame = async (token = tokenStore.selectedToken) => {
+  if (openingGameTokenId.value || isOpeningMultiGame.value) return;
   if (!token) {
     message.warning("请先选择一个Token");
     return;
   }
-  // 从 IndexedDB 获取 BIN 数据，同步到 localStorage
-  const binData = await getArrayBuffer(token.id);
-  if (!binData) {
-    message.error("未找到该Token的BIN数据");
-    return;
-  }
-  // 转换为 lx 格式后存入 localStorage
-  const converted = convertBinToLx(binData);
-  const hex = Array.from(converted)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  localStorage.setItem("bin_data_" + token.id, hex);
-  localStorage.setItem("current_bin_id", token.id);
-  let binList = [];
+  if (nativeGame && singleGameSession.value?.accountId === token.id) return resumeSingleGame(router);
+  openingGameTokenId.value = token.id;
   try {
-    binList = JSON.parse(localStorage.getItem("bin_file_list") || "[]");
-  } catch (e) {}
-  if (!binList.find((i) => i.id === token.id)) {
-    binList.push({
-      id: token.id,
-      name: token.name || "Token",
-      byteLength: binData.byteLength,
-      size: (binData.byteLength / 1024).toFixed(1) + " KB",
-      order: binList.length,
-    });
-    localStorage.setItem("bin_file_list", JSON.stringify(binList));
+    if (nativeGame) {
+      const session = await openSingleGame(token, { confirmSwitch: confirmRetainedSwitch });
+      if (session) await resumeSingleGame(router);
+      return;
+    }
+    await prepareSingleGameLaunch({ token, getArrayBuffer, localStorage });
+    await router.push({ name: "GamePlayer", query: { bin_id: token.id } });
+  } catch (error) {
+    if (error?.message === "未找到该账号的 BIN 数据") {
+      message.error("未找到该账号的 BIN 数据，请先导入对应的 BIN 文件");
+    } else if (error?.message === "该账号已在其他游戏窗口打开" || error?.message === "当前应用游戏环境不可用") {
+      message.warning(error.message);
+    } else {
+      message.error("打开游戏失败，请重试");
+    }
+  } finally {
+    openingGameTokenId.value = null;
   }
-  router.push("/game");
 };
+
+function confirmRetainedSwitch(previous) {
+  return new Promise(resolve => {
+    const cancel = () => resolve(false);
+    dialog.warning({
+      title: "切换游戏账号",
+      content: `切换会关闭「${previous.accountName}」的游戏窗口。`,
+      positiveText: "关闭并切换",
+      negativeText: "取消",
+      onPositiveClick: () => resolve(true),
+      onNegativeClick: cancel, onClose: cancel, onEsc: cancel, onMaskClick: cancel,
+    });
+  });
+}
+
+function confirmCloseRetained() {
+  const retained = singleGameSession.value;
+  if (!retained) return;
+  dialog.warning({
+    title: "关闭游戏",
+    content: `关闭后将结束「${retained.accountName}」的游戏连接。`,
+    positiveText: "关闭游戏",
+    negativeText: "取消",
+    onPositiveClick: () => closeSingleGame(retained.accountId),
+  });
+}
 
 // 开始任务管理 - 直接跳转到控制台
 const startTaskManagement = (token) => {
+  if (nativeGame && isGameAccountReserved(token.id)) {
+    if (singleGameSession.value?.accountId !== token.id) {
+      message.warning("该账号已在其他游戏窗口打开，请先关闭游戏窗口。");
+      return;
+    }
+    dialog.warning({
+      title: "切换到控制台连接",
+      content: "连接控制台前需要关闭该账号的游戏窗口。",
+      positiveText: "关闭并连接",
+      negativeText: "取消",
+      async onPositiveClick() {
+        await closeSingleGame(token.id);
+        startTaskManagement(token);
+      },
+    });
+    return;
+  }
   // 选择token
   tokenStore.selectToken(token.id);
   // 直接跳转到控制台，不等待连接
@@ -2412,6 +2500,33 @@ onUnmounted(() => {
   max-width: 1280px;
   margin: 0 auto;
   padding: 0 var(--spacing-lg);
+}
+
+.retained-game-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: var(--spacing-md);
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg-card, var(--bg-primary));
+}
+
+.retained-game-identity {
+  flex: 1;
+  min-width: 100px;
+  display: grid;
+}
+
+.retained-game-identity strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.retained-game-identity span {
+  color: var(--text-secondary);
 }
 
 /* ============ 统计概览（与云端任务页同范式） ============ */

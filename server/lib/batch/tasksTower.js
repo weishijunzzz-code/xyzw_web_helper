@@ -112,6 +112,8 @@ export function createTasksTower(deps) {
         let count = 0;
         const MAX_CLIMB = 100;
         let consecutiveFailures = 0;
+        let retriedRateLimit = false;
+        let rateLimitFailure;
 
         while (energy > 0 && count < MAX_CLIMB && !shouldStop.value) {
           try {
@@ -123,6 +125,7 @@ export function createTasksTower(deps) {
             );
             count++;
             consecutiveFailures = 0;
+            retriedRateLimit = false;
             addLog({
               time: new Date().toLocaleTimeString(),
               message: `${token.name} 爬塔第 ${count} 次`,
@@ -155,12 +158,27 @@ export function createTasksTower(deps) {
             }
           } catch (err) {
             if (err.message && err.message.includes("200400")) {
+              if (retriedRateLimit) {
+                rateLimitFailure = err;
+                break;
+              }
+              retriedRateLimit = true;
               addLog({
                 time: new Date().toLocaleTimeString(),
                 message: `${token.name} 操作过快 (200400)，等待5秒后重试...`,
                 type: "warning",
               });
               await new Promise((r) => setTimeout(r, 5000));
+              try {
+                roleInfo = await tokenStore.sendGetRoleInfo(tokenId);
+                const currentRole = roleInfo?.role || roleInfo?.body?.role || roleInfo?.data?.role;
+                const currentEnergy = currentRole?.tower?.energy;
+                if (!Number.isFinite(currentEnergy) || currentEnergy < 0) throw new Error('无法确认剩余爬塔体力');
+                energy = currentEnergy;
+              } catch (error) {
+                rateLimitFailure = new Error(`爬塔限频后未能核对体力，已停止重试：${error.message}`);
+                break;
+              }
               continue;
             }
 
@@ -189,7 +207,7 @@ export function createTasksTower(deps) {
                         type: "info",
                       });
                       // 发送领取请求，不等待响应，因为可能通过事件处理了
-                      tokenStore.sendMessage(tokenId, "tower_claimreward", { rewardId: rewardFloor });
+                      await tokenStore.sendMessage(tokenId, "tower_claimreward", { rewardId: rewardFloor });
                    }
                 }
               } catch (e) {
@@ -244,6 +262,7 @@ export function createTasksTower(deps) {
             5000,
           );
         }
+        if (rateLimitFailure) throw rateLimitFailure;
         tokenStatus.value[tokenId] = "completed";
         addLog({
           time: new Date().toLocaleTimeString(),

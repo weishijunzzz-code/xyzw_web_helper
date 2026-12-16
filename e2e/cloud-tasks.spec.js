@@ -41,16 +41,20 @@ async function mountCloud(page, options = {}) {
     if (path.startsWith('/api/settings/')) return reply({ value: null });
     return reply({ error: `unexpected ${path}` }, 400);
   });
+  await openCloudPage(page);
+  if (!options.empty) await expect(page.locator('.cloud-account-card')).toHaveCount(17);
+  return state;
+}
+
+async function openCloudPage(page) {
   await page.goto('/');
-  await expect(page.locator('.home-page')).toBeVisible();
+  await expect(page.locator('.home-page')).toBeVisible({ timeout: 20000 });
   await page.evaluate(async () => {
     const router = document.querySelector('#app').__vue_app__.config.globalProperties.$router;
     router.addRoute({ path: '/cloud-preview', component: (await import('/src/views/CloudTasks.vue')).default });
     await router.push('/cloud-preview');
   });
   await expect(page.locator('.cloud-summary')).toBeVisible();
-  if (!options.empty) await expect(page.locator('.cloud-account-card')).toHaveCount(17);
-  return state;
 }
 async function schedules(page) {
   await page.getByRole('tab', { name: /定时任务/ }).click();
@@ -196,6 +200,48 @@ test('cloud supports empty lists and stops bulk submission on expired login', as
   expect(state.writes.length).toBeLessThanOrEqual(3);
 });
 
+test('cloud account sync uses atomic setting seed and skips BIN for a rejected account', async ({ page }) => {
+  const local = [{ id: 'owned-sync', name: '可刷新账号', token: 'fixture' }, { id: 'foreign-sync', name: '已占用账号', token: 'fixture' }];
+  const requests = [];
+  await mountCloud(page, { empty: true });
+  await page.evaluate(async accounts => {
+    const { useTokenStore } = await import('/src/stores/tokenStore.ts');
+    useTokenStore().gameTokens = accounts;
+    for (const account of accounts) localStorage.setItem(`daily-settings:${account.id}`, JSON.stringify({ bossTimes: 2 }));
+    await new Promise((resolve, reject) => {
+      const open = indexedDB.open('xyzw', 1);
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const tx = open.result.transaction('tokens', 'readwrite');
+        for (const account of accounts) tx.objectStore('tokens').put({ id: account.id, data: new Uint8Array([1, 2]).buffer });
+        tx.oncomplete = () => { open.result.close(); resolve(); };
+        tx.onerror = () => reject(tx.error);
+      };
+    });
+  }, local);
+  await page.route('**/api/token/import', route => {
+    const [{ id }] = route.request().postDataJSON().tokens;
+    requests.push(['import', id]);
+    return route.fulfill({ json: { imported: id === 'owned-sync' ? 1 : 0 } });
+  });
+  await page.route('**/api/settings/**', route => {
+    requests.push(['settings', decodeURIComponent(new URL(route.request().url()).pathname), route.request().postDataJSON()]);
+    return route.fulfill({ json: { ok: true, created: false } });
+  });
+  await page.route('**/api/token/*/bin', route => {
+    requests.push(['bin', new URL(route.request().url()).pathname]);
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.getByRole('button', { name: '全部同步（含 BIN）' }).click();
+  await expect(page.getByText('同步完成：成功 1 个，失败 1 个')).toBeVisible();
+  expect(requests).toEqual([
+    ['import', 'owned-sync'],
+    ['settings', '/api/settings/daily-settings:owned-sync', { value: { bossTimes: 2 }, ifAbsent: true }],
+    ['bin', '/api/token/owned-sync/bin'],
+    ['import', 'foreign-sync'],
+  ]);
+});
+
 test('cloud card content remains legible across all accent and appearance combinations', async ({ page }) => {
   await mountCloud(page);
   await schedules(page);
@@ -325,24 +371,30 @@ test('cloud polling pauses while hidden, resumes immediately, and stops on unmou
 });
 
 
-test('execution mode defaults preserve legacy plans and save account mode explicitly', async ({ page }) => {
+test('schedule form defaults to three accounts and saves execution mode and account concurrency', async ({ page }) => {
   const state = await mountCloud(page);
   await schedules(page);
   await page.getByRole('button', { name: '新建任务', exact: true }).click();
   await expect(page.locator('.cloud-task-form')).toContainText('按账号连续执行');
+  await expect(page.locator('.cloud-task-form')).toContainText('3 个账号');
   await page.getByRole('button', { name: '取消', exact: true }).click();
   await page.locator('.cloud-schedule-card').first().getByRole('button', { name: '编辑', exact: true }).click();
   await expect(page.locator('.cloud-task-form')).toContainText('按任务批次执行');
   await page.locator('.cloud-task-form .n-form-item').filter({ hasText: '执行模式' }).locator('.n-base-selection').click();
   await page.getByText('按账号连续执行', { exact: true }).click();
+  await page.locator('.cloud-task-form .n-form-item').filter({ hasText: '账号并发数' }).locator('.n-base-selection').click();
+  await page.getByText('2 个账号', { exact: true }).click();
   await page.getByRole('button', { name: '保存修改', exact: true }).click();
   await expect.poll(() => state.writes.find(item => item.settings)?.settings.executionMode).toBe('account');
+  expect(state.writes.find(item => item.settings).settings.maxActive).toBe(2);
 });
 
-test('failed-item retry defaults exclude uncertain writes, requires review, and keeps independent history', async ({ page }) => {
+test('failed-item retry shows queued, running and finished states while keeping independent history', async ({ page }, testInfo) => {
   const state = await mountCloud(page);
   const result = { version: 2, runId: 'original', status: 'partial', summary: { results: [{ task: 'climbTower', status: 'partial', accounts: { details: [
-    { id: 'account-0', name: '连接失败账号', status: 'error', stage: 'preflight', submitted: false, reason: '角色信息未就绪', attempts: [{ attempt: 1, status: 'error', reason: '连接失败' }] },
+    { id: 'account-0', name: '连接失败账号', status: 'error', stage: 'preflight', submitted: false, reason: '角色信息未就绪', attempts: [{ attempt: 1, status: 'error', reason: '连接失败' }],
+      timing: { connectionMs: 64000, taskMs: 0, rewardMs: 0, rateLimitCount: 3, cooldownMs: 25000, requestTimeoutCount: 1, configMs: 6000,
+        slowSteps: [{ name: '读取日常领奖状态', durationMs: 27000, rateLimitCount: 3, requestTimeoutCount: 1 }] } },
     { id: 'account-1', name: '超时待确认账号', status: 'unverified', submitted: true, reason: '请求超时' },
     { id: 'account-2', name: '已成功账号', status: 'ok' },
   ] } }] } };
@@ -357,54 +409,135 @@ test('failed-item retry defaults exclude uncertain writes, requires review, and 
     if (path.includes('/runs/')) return reply(records.find(run => path.endsWith(`/${run.id}`)));
     if (path.endsWith('/retry')) {
       selection = route.request().postDataJSON();
-      records.unshift({ id: 'retry-1', parentRunId: 'original', taskId: 'task-0', state: 'running', startedAt: '2026-11-17T02:05:00Z' });
-      return reply({ status: 'started', runId: 'retry-1' });
+      records.unshift({ id: 'retry-1', parentRunId: 'original', taskId: 'task-0', state: 'queued', queuedAt: '2026-11-17T02:05:00Z' });
+      state.tasks[0].activeRunState = 'queued';
+      return reply({ status: 'queued', runId: 'retry-1' });
     }
     return route.fallback();
   });
+  const updatedTasks = page.waitForResponse(response => new URL(response.url()).pathname === '/api/scheduled-tasks');
   state.socket.send(JSON.stringify({ type: 'taskComplete', data: { result: { persisted: true } } }));
+  await updatedTasks;
   await schedules(page);
   await page.locator('.cloud-schedule-card').first().getByRole('button', { name: '执行详情', exact: true }).click();
   const modal = page.locator('.cloud-execution-modal');
   await expect(modal.getByRole('checkbox')).toHaveCount(2);
+  await expect(modal).toContainText('连接 1 分 4 秒 · 普通任务 0 秒 · 领奖 0 秒');
+  await expect(modal).toContainText('限频 3 次 · 冷却 25 秒 · 请求超时 1 次');
+  await expect(modal).toContainText('配置读取 6 秒');
+  await expect(modal).toContainText('读取日常领奖状态 · 27 秒 · 限频 3 次 · 请求超时 1 次');
   await expect(modal.getByRole('checkbox').first()).toBeChecked();
   await expect(modal.getByRole('checkbox').nth(1)).not.toBeChecked();
   await page.setViewportSize({ width: 390, height: 900 });
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await page.screenshot({ path: '.screenshots/cloud-retry-selection-mobile.png', animations: 'disabled' });
+  await page.screenshot({ path: testInfo.outputPath('cloud-retry-selection-mobile.png'), animations: 'disabled' });
   await modal.getByRole('button', { name: /补跑失败项/ }).click();
   await expect(page.getByRole('dialog').filter({ hasText: '确认补跑失败项' })).toContainText('重复购买或消耗');
   await page.getByRole('button', { name: '确认补跑', exact: true }).click();
-  await expect(modal).toContainText('执行中／等待账号队列');
+  await expect(modal).toContainText('排队中');
   expect(selection.selection).toEqual([{ tokenId: 'account-0', task: 'climbTower' }]);
   expect(selection.runId).toBe('original');
   expect(state.tasks[0].lastResult).toEqual(result);
+  records[0].state = 'running';
+  state.tasks[0].activeRunState = 'running';
+  state.socket.send(JSON.stringify({ type: 'scheduledRunState', data: { taskId: 'task-0', runId: 'retry-1', state: 'running' } }));
+  await expect(modal).toContainText('执行中');
+  state.tasks[0].activeRunState = null;
   records[0].state = 'finished'; records[0].result = { version: 2, runId: 'retry-1', status: 'ok', summary: { results: [] } };
-  state.socket.send(JSON.stringify({ type: 'taskComplete', data: { result: { persisted: true, runId: 'retry-1', status: 'ok' } } }));
+  state.socket.send(JSON.stringify({ type: 'taskComplete', data: { result: { taskId: 'task-0', persisted: true, runId: 'retry-1', status: 'ok' } } }));
   await expect(modal).toContainText('本次为补跑，原记录：original');
-  await expect(modal).not.toContainText('执行中／等待账号队列');
-  await page.screenshot({ path: '.screenshots/cloud-retry-record.png', animations: 'disabled' });
+  await expect(modal).toContainText('日常计划 0 · 成功');
+  await page.screenshot({ path: testInfo.outputPath('cloud-retry-record.png'), animations: 'disabled' });
+});
+
+test('fresh execution follows the current run and keeps manually selected history during later pushes', async ({ page }) => {
+  const state = await mountCloud(page);
+  const task = state.tasks[0];
+  const snapshot = { tokenIds: task.tokenIds, settings: task.settings };
+  const old = { id: 'old-run', taskId: task.id, state: 'finished', startedAt: '2026-12-13T00:00:00Z', result: {
+    version: 2, runId: 'old-run', status: 'error', summary: { reason: '旧版读取状态失败', results: [] },
+  } };
+  const newRun = { id: 'new-run', taskId: task.id, state: 'running', startedAt: '2026-12-14T00:00:00Z',
+    snapshot, dailyRewardVersion: 'a'.repeat(64), progress: {
+      entries: [], active: task.tokenIds.slice(0, 3).map((id, i) => ({ id, name: `并发测试账号 ${i + 1}`,
+        task: task.settings.selectedTasks[0], stage: i === 0 ? 'preflight' : 'execution' })),
+    } };
+  const records = [old];
+  task.lastResult = old.result;
+  await page.route('**/api/scheduled-tasks/task-0/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith('/runs')) return route.fulfill({ json: records.map(run => ({ ...run, status: run.result?.status })) });
+    if (path.includes('/runs/')) return route.fulfill({ json: records.find(run => path.endsWith(`/${run.id}`)) });
+    if (path.endsWith('/run')) {
+      records.unshift(newRun);
+      return route.fulfill({ json: { status: 'started', runId: newRun.id } });
+    }
+    return route.fallback();
+  });
+  const pushRunning = id => state.socket.send(JSON.stringify({ type: 'scheduledRunState', data: { taskId: task.id, runId: id, state: 'running' } }));
+  await schedules(page);
+  const card = page.locator('.cloud-schedule-card').first();
+  const detail = page.locator('.cloud-execution-modal');
+  await card.getByRole('button', { name: '立即执行', exact: true }).click();
+  await expect(detail).toContainText('运行编号 new-run · 领奖版本 aaaaaaaaaaaa');
+  await expect(detail).toContainText('正在连接 并发测试账号 1');
+  await expect(detail).toContainText('正在执行 并发测试账号 2');
+  await expect(detail).toContainText('正在执行 并发测试账号 3');
+  await expect(detail).not.toContainText('旧版读取状态失败');
+  await detail.locator('.n-base-selection').click();
+  await page.getByText(/2026.*12.*13.*执行.*失败/).click();
+  await expect(detail).toContainText('旧版读取状态失败');
+  const next = { ...newRun, id: 'next-run', startedAt: '2026-12-14T01:00:00Z' };
+  newRun.state = 'finished';
+  records.unshift(next);
+  const refreshed = page.waitForResponse(response => response.url().includes('/runs/old-run'));
+  pushRunning(next.id);
+  await refreshed;
+  await expect(detail).toContainText('运行编号 old-run');
+  await page.keyboard.press('Escape');
+  await card.getByRole('button', { name: '执行记录', exact: true }).click();
+  await expect(detail).toContainText('运行编号 next-run');
+  const later = { ...next, id: 'later-run', startedAt: '2026-12-14T02:00:00Z' };
+  next.state = 'finished';
+  records.unshift(later);
+  pushRunning(later.id);
+  await expect(detail).toContainText('运行编号 later-run');
 });
 
 
-test('camp detail presents confirmed counts, losses and preserved opportunities on mobile', async ({ page }) => {
+test('camp detail presents all seven saved outcomes after reopening on mobile', async ({ page }, testInfo) => {
   const state = await mountCloud(page);
   state.tasks[0].lastRun = '2026-11-17T03:00:00Z';
-  state.tasks[0].lastResult = { version: 2, status: 'partial', summary: { results: [{ task: 'batchCampChallenge', status: 'partial', accounts: { details: [
-    { id: 'account-0', name: '营地账号', status: 'partial', reason: '实战失利后继续处理剩余机会', camp: { initialUsed: 2, finalUsed: 4, remaining: 6, wins: 1, losses: 1, unknown: 0, battles: [{ nodeId: 11, name: '二区目标', status: 'error', simulatedWins: 3 }] } },
-    { id: 'account-1', name: '保留机会账号', status: 'incomplete', reason: '无合格目标，保留剩余机会', camp: { initialUsed: 0, finalUsed: 0, remaining: 10, wins: 0, losses: 0, unknown: 0 } },
-  ] } }] } };
+  const details = [
+    { id: 'account-0', name: '营地账号', status: 'partial', reason: '实战失利后继续处理剩余机会', camp: { initialUsed: 2, finalUsed: 4, remaining: 6, confirmedBattles: 2, usedThisRun: 2, wins: 1, losses: 1, unknown: 0, battles: [{ nodeId: 11, name: '二区目标', status: 'error', simulatedWins: 3 }] } },
+    { id: 'account-1', name: '保留机会账号', status: 'incomplete', stage: 'execution', reason: '连续两轮目标变化且无有效进展，保留剩余机会', camp: { initialUsed: 0, finalUsed: 0, remaining: 10, wins: 0, losses: 0, unknown: 0 } },
+    ...Array.from({ length: 5 }, (_, index) => ({ id: `account-${index + 2}`, name: `营地账号 ${index + 3}`, status: 'skip', reason: '今日次数已用完' })),
+  ];
+  state.tasks[0].tokenIds = details.map(account => account.id);
+  state.tasks[0].lastResult = { version: 2, runId: 'camp-run', status: 'partial', summary: { accountConcurrency: 3, results: [
+    { task: 'batchCampChallenge', status: 'partial', accounts: { details } },
+  ] } };
   state.tasks[1].lastResult = { version: 2, status: 'incomplete', summary: { results: [] } };
-  state.socket.send(JSON.stringify({ type: 'taskComplete', data: { result: { persisted: true } } }));
+  const savedRun = { id: 'camp-run', state: 'finished', startedAt: '2026-11-17T02:30:00Z', finishedAt: state.tasks[0].lastRun, result: state.tasks[0].lastResult };
+  await page.route('**/api/scheduled-tasks/task-0/runs**', route => {
+    const path = new URL(route.request().url()).pathname;
+    return route.fulfill({ json: path.endsWith('/camp-run') ? savedRun : [{ ...savedRun, status: 'partial' }] });
+  });
+  await openCloudPage(page);
   await schedules(page);
   await expect(page.locator('.cloud-schedule-card').nth(1).locator('.cloud-task-result')).toContainText('未完成');
   await page.setViewportSize({ width: 390, height: 900 });
   await page.locator('.cloud-schedule-card').first().getByRole('button', { name: '执行详情', exact: true }).click();
   const detail = page.locator('.cloud-execution-modal');
   await expect(detail).toContainText('开始已用 2 · 结束已用 4 · 剩余 6');
-  await expect(detail).toContainText('本轮胜利 1 · 失败 1 · 结果不明 0');
+  await expect(detail).toContainText('已记录 7 个账号');
+  await expect(detail).toContainText('用时 30 分 0 秒 · 并发上限 3 个账号');
+  await expect(detail.locator('.cloud-account-result')).toHaveCount(7);
+  await expect(detail).toContainText('本轮已确认实战 2 场 · 确认消耗 2 次');
+  await expect(detail).toContainText('战斗响应 · 胜利 1 · 失败 1 · 结果不明 0');
   await expect(detail).toContainText('保留机会账号 · 未完成');
+  await expect(detail).toContainText('连续两轮目标变化且无有效进展');
   await expect(detail).toContainText('区域2 二区目标：失败（模拟 3/3 胜）');
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await page.screenshot({ path: '.screenshots/camp-challenge-details-390.png', animations: 'disabled' });
+  await page.screenshot({ path: testInfo.outputPath('camp-challenge-details-390.png'), animations: 'disabled' });
 });

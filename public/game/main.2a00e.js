@@ -559,56 +559,56 @@ window.installRemoteAssetLoader = function () {
   console.log('[remoteAssets] 资源加载已切换到 CDN')
 }
 
-window.boot = async function () {
+window.boot = async function ({ autoFullscreen = true, onGameBundleLoaded, onReady, onFailure } = {}) {
+  function loadAsset(load) {
+    return new Promise((resolve, reject) => load((error, asset) => {
+      if (error) reject(error)
+      else resolve(asset)
+    }))
+  }
+
   try {
     await window.ensureBundleVers()
-  } catch (err) {
-    console.error('[remoteAssets] 远程版本拉取失败，已停止启动以避免加载旧资源', err)
-    throw err
-  }
+    window.installRemoteAssetLoader()
 
-  window.installRemoteAssetLoader()
-
-  var settings = window._CCSettings
-  window._CCSettings = undefined
-  var onProgress = null
-
-  var RESOURCES = cc.AssetManager.BuiltinBundleName.RESOURCES
-  var INTERNAL = cc.AssetManager.BuiltinBundleName.INTERNAL
-  var MAIN = cc.AssetManager.BuiltinBundleName.MAIN
-  function setLoadingDisplay() {
-    // Loading splash scene
-    var splash = document.getElementById('splash')
-    var progressBar = splash.querySelector('.progress-bar span')
-    onProgress = function (finish, total) {
-      var percent = (100 * finish) / total
-      if (progressBar) {
-        progressBar.style.width = percent.toFixed(2) + '%'
-      }
-    }
-    splash.style.display = 'block'
-    progressBar.style.width = '0%'
-
-    cc.director.once(cc.Director.EVENT_AFTER_SCENE_LAUNCH, function () {
-      splash.style.display = 'none'
+    const settings = window._CCSettings
+    window._CCSettings = undefined
+    const { RESOURCES, INTERNAL, MAIN } = cc.AssetManager.BuiltinBundleName
+    cc.assetManager.init({
+      bundleVers: settings.bundleVers,
+      remoteBundles: settings.remoteBundles,
+      server: settings.server
     })
-  }
 
-  var onStart = function () {
+    const preloadBundles = settings.hasResourcesBundle ? [INTERNAL, RESOURCES] : [INTERNAL]
+    const scripts = settings.jsList.map(path => 'src/' + path)
+    const loadBundle = name => loadAsset(done => cc.assetManager.loadBundle(name, done))
+    await Promise.all([
+      loadAsset(done => cc.assetManager.loadScript(scripts, done)),
+      ...preloadBundles.map(loadBundle)
+    ])
+    const gameBundle = await loadBundle(MAIN)
+    await onGameBundleLoaded?.(gameBundle)
+
+    const gameOptions = {
+      id: 'GameCanvas',
+      debugMode: settings.debug ? cc.debug.DebugMode.INFO : cc.debug.DebugMode.ERROR,
+      showFPS: settings.debug,
+      frameRate: 30,
+      groupList: settings.groupList,
+      collisionMatrix: settings.collisionMatrix
+    }
+    await new Promise(resolve => cc.game.run(gameOptions, resolve))
+
     cc.view.enableRetina(true)
-
-    // 启用资源缓存
-    cc.assetManager.downloader.maxConcurrency = 10;
-    cc.assetManager.downloader.maxRequestsPerFrame = 10;
-    // 强制使用缓存
+    // 较旧的安卓浏览器需要较低的资源下载并发。
+    const downloadLimit = cc.sys.isBrowser && cc.sys.os === cc.sys.OS_ANDROID ? 2 : 10
+    cc.assetManager.downloader.maxConcurrency = downloadLimit
+    cc.assetManager.downloader.maxRequestsPerFrame = downloadLimit
     if (cc.assetManager.pipeline && cc.AssetManager.Pipeline && cc.AssetManager.Pipeline.CacheDownloader) {
-      cc.assetManager.pipeline.insert(0, cc.AssetManager.Pipeline.CacheDownloader);
+      cc.assetManager.pipeline.insert(0, cc.AssetManager.Pipeline.CacheDownloader)
     }
     cc.view.resizeWithBrowserSize(true)
-
-    if (cc.sys.isBrowser) {
-      // setLoadingDisplay();
-    }
 
     if (cc.sys.isMobile) {
       if (settings.orientation === 'landscape') {
@@ -617,7 +617,7 @@ window.boot = async function () {
         cc.view.setOrientation(cc.macro.ORIENTATION_PORTRAIT)
       }
       cc.view.enableAutoFullScreen(
-        [
+        autoFullscreen && [
           cc.sys.BROWSER_TYPE_BAIDU,
           cc.sys.BROWSER_TYPE_BAIDU_APP,
           cc.sys.BROWSER_TYPE_WECHAT,
@@ -629,75 +629,26 @@ window.boot = async function () {
       )
     }
 
-    // Limit downloading max concurrent task to 2,
-    // more tasks simultaneously may cause performance draw back on some android system / browsers.
-    // You can adjust the number based on your own test result, you have to set it before any loading process to take effect.
-    if (cc.sys.isBrowser && cc.sys.os === cc.sys.OS_ANDROID) {
-      cc.assetManager.downloader.maxConcurrency = 2
-      cc.assetManager.downloader.maxRequestsPerFrame = 2
-    }
-
-    var launchScene = settings.launchScene
-    var bundle = cc.assetManager.bundles.find(function (b) {
-      return b.getSceneInfo(launchScene)
-    })
-
-    bundle.loadScene(launchScene, null, onProgress, function (err, scene) {
-      if (!err) {
-        cc.director.runSceneImmediate(scene)
-        if (cc.sys.isBrowser) {
-          // show canvas
-          var canvas = document.getElementById('GameCanvas')
-          canvas.style.visibility = ''
-          var div = document.getElementById('GameDiv')
-          if (div) {
-            div.style.backgroundImage = ''
-          }
-          console.log('Success to load scene: ' + launchScene)
-        }
+    const launchScene = settings.launchScene
+    const bundle = cc.assetManager.bundles.find(candidate => candidate.getSceneInfo(launchScene))
+    if (!bundle) throw new Error('Launch scene not found: ' + launchScene)
+    const scene = await loadAsset(done => bundle.loadScene(launchScene, null, null, done))
+    if (!scene) throw new Error('Launch scene is empty: ' + launchScene)
+    cc.director.runSceneImmediate(scene)
+    if (cc.sys.isBrowser) {
+      const canvas = document.getElementById('GameCanvas')
+      canvas.style.visibility = ''
+      const div = document.getElementById('GameDiv')
+      if (div) {
+        div.style.backgroundImage = ''
       }
-    })
-  }
-
-  var option = {
-    id: 'GameCanvas',
-    debugMode: settings.debug ? cc.debug.DebugMode.INFO : cc.debug.DebugMode.ERROR,
-    showFPS: settings.debug,
-    frameRate: 30,
-    groupList: settings.groupList,
-    collisionMatrix: settings.collisionMatrix
-  }
-
-  cc.assetManager.init({
-    bundleVers: settings.bundleVers,
-    remoteBundles: settings.remoteBundles,
-    server: settings.server
-  })
-
-  var bundleRoot = [INTERNAL]
-  settings.hasResourcesBundle && bundleRoot.push(RESOURCES)
-
-  var count = 0
-  function cb(err) {
-    if (err) return console.error(err.message, err.stack)
-    count++
-    if (count === bundleRoot.length + 1) {
-      cc.assetManager.loadBundle(MAIN, function (err) {
-        if (!err) {
-          cc.game.run(option, onStart)
-        }
-      })
+      console.log('Success to load scene: ' + launchScene)
     }
+  } catch (err) {
+    console.error('[game] 启动失败', err)
+    onFailure?.(err)
+    throw err
   }
 
-  cc.assetManager.loadScript(
-    settings.jsList.map(function (x) {
-      return 'src/' + x
-    }),
-    cb
-  )
-
-  for (var i = 0; i < bundleRoot.length; i++) {
-    cc.assetManager.loadBundle(bundleRoot[i], cb)
-  }
+  await onReady?.()
 }

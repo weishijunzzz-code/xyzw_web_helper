@@ -26,12 +26,12 @@ export class PushService {
     });
   }
 
-  broadcast(type, data) {
+  broadcast(type, data, userId) {
     const msg = JSON.stringify({ type, data, ts: Date.now() });
     for (const [ws, auth] of this.clients) {
       if (auth.exp <= Date.now()) {
         ws.close(1008, "Session expired");
-      } else if (ws.readyState === 1 && this.ownsAccount(data?.tokenId, auth.userId)) {
+      } else if (ws.readyState === 1 && (userId === undefined ? this.ownsAccount(data?.tokenId, auth.userId) : auth.userId === userId)) {
         ws.send(msg);
       }
     }
@@ -53,7 +53,11 @@ export class PushService {
     this.broadcast('taskProgress', { tokenId, taskName, progress, total, message });
   }
 
-  taskComplete(tokenId, taskName, result) {
-    this.broadcast('taskComplete', { tokenId, taskName, result });
+  taskComplete(tokenId, taskName, result, userId) {
+    this.broadcast('taskComplete', { tokenId, taskName, result }, userId);
+  }
+
+  scheduledRunState(userId, taskId, runId, state) {
+    this.broadcast('scheduledRunState', { taskId, runId, state }, userId);
   }
 }

@@ -309,6 +309,7 @@ export function registerDefaultCommands(reg) {
 
     // 队伍相关
     .register("presetteam_getinfo")
+    .register("presetteam_typegetinfo")
     .register("presetteam_setteam")
     .register("presetteam_saveteam", { teamId: 1 })
     .register("role_gettargetteam")
@@ -337,6 +338,12 @@ export function registerDefaultCommands(reg) {
 
     // 梦魇相关
     .register("nightmare_getroleinfo")
+    .register("nightmare_getcharm")
+    .register("nightmare_buycharm")
+    .register("nightmare_dismiss")
+    .register("nightmare_claimweekreward")
+    .register("nightmare_clickturntable")
+    .register("nightmare_claimturnrewardtimes")
     .register("dungeon_selecthero")
     .register("dungeon_buymerchant")
     // 活动/任务
@@ -438,6 +445,7 @@ export function registerDefaultCommands(reg) {
     .register("hero_calcpowerbyteam")
     .register("queue_getinfo")
     .register("nmext_getinfo")
+    .register("nmext_startboss")
     .register("discount_getdiscountinfo")
 
     // 换皮闯关相关

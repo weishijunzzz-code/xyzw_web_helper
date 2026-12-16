@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { ownsToken, validateOwnedTokenIds } from './accountOwnership.js';
 
 export function taskRoutes(gameManager) {
   const router = Router();
@@ -20,7 +21,7 @@ export function taskRoutes(gameManager) {
   router.post('/disconnect-all', (req, res) => {
     const tokens = gameManager.db.getAllTokens(req.userId);
     for (const t of tokens) {
-      gameManager.disconnect(t.id);
+      gameManager.disconnect(t.id, req.userId);
     }
     res.json({ ok: true });
   });
@@ -28,11 +29,17 @@ export function taskRoutes(gameManager) {
   router.post('/batch-send', async (req, res) => {
     const { tokenIds, cmd, params, timeout } = req.body;
     if (!cmd) return res.status(400).json({ error: 'cmd required' });
-    const ids = tokenIds || gameManager.db.getAllTokens(req.userId).map(t => t.id);
+    const ids = tokenIds ?? gameManager.db.getAllTokens(req.userId).map(t => t.id);
+    const invalid = validateOwnedTokenIds(gameManager.db, req.userId, ids);
+    if (invalid) return res.status(invalid.status).json({ error: invalid.error });
     const results = [];
     for (const id of ids) {
       try {
-        const result = await gameManager.sendMessageWithPromise(id, cmd, params || {}, timeout || 5000);
+        if (!ownsToken(gameManager.db, req.userId, id)) {
+          results.push({ id, status: 'error', error: 'not found' });
+          continue;
+        }
+        const result = await gameManager.sendMessageWithPromise(id, cmd, params || {}, timeout || 5000, { userId: req.userId });
         results.push({ id, status: 'ok', result });
       } catch (e) {
         results.push({ id, status: 'error', error: e.message });
@@ -43,6 +50,7 @@ export function taskRoutes(gameManager) {
 
   router.post('/daily/:tokenId', async (req, res) => {
     const { tokenId } = req.params;
+    if (!ownsToken(gameManager.db, req.userId, tokenId)) return res.status(404).json({ error: 'not found' });
     try {
       const gm = gameManager;
       const results = [];
@@ -56,8 +64,12 @@ export function taskRoutes(gameManager) {
       ];
 
       for (const c of cmds) {
+        if (!ownsToken(gm.db, req.userId, tokenId)) {
+          results.push({ name: c.name, status: 'error', error: 'not found' });
+          continue;
+        }
         try {
-          await gm.sendMessageWithPromise(tokenId, c.cmd, c.params || {}, 8000);
+          await gm.sendMessageWithPromise(tokenId, c.cmd, c.params || {}, 8000, { userId: req.userId });
           results.push({ name: c.name, status: 'ok' });
           gm.push.taskProgress(tokenId, 'daily', results.length, cmds.length, `${c.name} 完成`);
         } catch (e) {
@@ -67,7 +79,7 @@ export function taskRoutes(gameManager) {
         await new Promise(resolve => setTimeout(resolve, 500));
       }
 
-      gm.push.taskComplete(tokenId, 'daily', results);
+      gm.push.taskComplete(tokenId, 'daily', results, req.userId);
       res.json(results);
     } catch (e) {
       res.status(400).json({ error: e.message });

@@ -50,6 +50,32 @@ const DAY_MS = 86400000;
 const WEEK_MS = 7 * DAY_MS;
 const DATE_RE = /^(\d{4})\/(\d{1,2})\/(\d{1,2})$/;
 
+// The monthly war-guess shop uses the final's endDate. Apex match status uses date instead.
+export function createMonthlyWarGuessWindows(finals) {
+  if (!Array.isArray(finals) || !finals.length) throw new Error('赛程缺少决赛条目');
+  return finals.map(({ endDate, fightTime }) => {
+    const date = DATE_RE.exec(endDate);
+    if (!date || !Number.isInteger(fightTime) || fightTime <= 300 || fightTime >= 86400) {
+      throw new Error('决赛日期或开赛时间无效');
+    }
+    const [, year, month, day] = date;
+    const isoDate = `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+    const midnight = new Date(`${isoDate}T00:00:00Z`);
+    if (!Number.isFinite(+midnight) || !midnight.toISOString().startsWith(isoDate)) {
+      throw new Error('决赛日期无效');
+    }
+    const startsAt = +midnight - 8 * 60 * 60 * 1000;
+    return { startsAt, closesAt: startsAt + (fightTime - 300) * 1000 };
+  }).sort((a, b) => a.startsAt - b.startsAt);
+}
+
+const monthlyWarGuessWindows = createMonthlyWarGuessWindows(Object.values(apexScheduleMap).filter(({ stage }) => stage === 10));
+
+export function getMonthlyWarGuessWindow(now = Date.now(), schedule = monthlyWarGuessWindows) {
+  const window = schedule.find(({ startsAt }) => now < startsAt + DAY_MS);
+  return window ? { ...window, open: now >= window.startsAt && now < window.closesAt } : null;
+}
+
 /** 单场赛程状态。数值与客户端 EApexScheduleStatus 完全一致。 */
 export const ApexScheduleStatus = {
   None: 0, // 尚未解锁（未到当日 0 点 / 同日前一场未结束）

@@ -1,8 +1,17 @@
-if (new URLSearchParams(window.location.search).get("showTools") !== "1" && window.parent !== window) {
+(() => {
+  const query = new URLSearchParams(window.location.search);
+  const page = document.documentElement;
+  const sameOriginWindow = window.parent === window || Boolean(window.frameElement);
+  const showScriptTools = sameOriginWindow && page.hasAttribute("data-single-game") &&
+    query.get("showScriptTools") === "1" && query.get("android_no_scripts") !== "1";
+  if (showScriptTools) page.setAttribute("data-pc-script-tools", "");
+  if (window.parent === window || query.get("showTools") === "1") return;
+
   const style = document.createElement("style");
-  style.textContent = "#binTool,#binToast,#script-tool-toggle,#script-tool-container,#script-confirm{display:none!important}";
+  const hidden = showScriptTools ? "#binTool,#binToast" : "#binTool,#binToast,#script-tool-toggle,#script-tool-container,#script-confirm";
+  style.textContent = `${hidden}{display:none!important}`;
   document.head.appendChild(style);
-}
+})();
 
 (() => {
   const holdDelay = 450;

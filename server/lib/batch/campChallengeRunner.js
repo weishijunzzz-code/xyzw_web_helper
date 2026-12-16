@@ -48,7 +48,7 @@ const rejected = error => /服务器错误|server error/i.test(error.message || 
 
 export async function runCampChallenge({ send, settings = {}, stopped = () => false, log = () => {}, now = () => new Date(), wait = sleep }) {
   const day = campCalendar(now());
-  const stats = { initialUsed: null, finalUsed: null, maxAttacks: MAX_ATTACKS, remaining: null, wins: 0, losses: 0, unknown: 0, quotaConfirmed: false, stateConfirmed: true, battles: [] };
+  const stats = { initialUsed: null, finalUsed: null, maxAttacks: MAX_ATTACKS, remaining: null, usedThisRun: 0, confirmedBattles: 0, wins: 0, losses: 0, unknown: 0, quotaConfirmed: false, stateConfirmed: true, battles: [] };
   let reason = ''; let originalSlot = null; let switched = false; let board = null; let fatal = false;
   const unstable = new Set();
   let lastObservedUsed = null;
@@ -58,7 +58,7 @@ export async function runCampChallenge({ send, settings = {}, stopped = () => fa
   }
   async function read(command, params = {}, timeout = 8000) {
     checkDay();
-    const response = await send(command, params, timeout);
+    const response = await send(command, params, timeout, { validateBeforeSend: checkDay });
     if (response?.code != null && response.code !== 0) { const error = new Error(`服务器错误: ${response.code} - ${response.hint || response.error || '未知错误'}`); error.serverRejected = true; throw error; }
     return response;
   }
@@ -88,11 +88,14 @@ export async function runCampChallenge({ send, settings = {}, stopped = () => fa
     if (used >= MAX_ATTACKS) stats.quotaConfirmed = true;
     return result;
   }
-  function progress(a, b) { return a.used !== b.used || JSON.stringify(a.defenders) !== JSON.stringify(b.defenders); }
-  async function verify(before) {
+  const usedIncreased = (before, after) => after.used != null && after.used > before.used;
+  const targetState = target => target && JSON.stringify([
+    String(target.roleId), Number(target.challengeCnt || 0), Number(target.failCnt || 0), Boolean(target.defeated),
+  ]);
+  async function verify(before, hasProgress = usedIncreased) {
     let latest = null;
     for (let round = 0; round < 2; round++) {
-      try { latest = await readBoard(); if (progress(before, latest) || stats.quotaConfirmed) return { board: latest, changed: true }; }
+      try { latest = await readBoard(); if (hasProgress(before, latest)) return { board: latest, changed: true }; }
       catch (error) { if (error.crossDay || error.stopped) throw error; log(`战后复核${round + 1}失败：${error.message}`, 'warning'); }
       if (round === 0) await wait(1000);
     }
@@ -114,33 +117,41 @@ export async function runCampChallenge({ send, settings = {}, stopped = () => fa
   }
   function targetKey(nodeId, defender, ours, enemy) { return JSON.stringify([nodeId, String(defender.roleId), ours.fingerprint, stable(enemy)]); }
   async function choose(ours) {
+    let unavailable = false;
     for (const area of AREA_ORDER) {
-      const candidates = Object.entries(board.defenders).filter(([node, target]) => Math.ceil(Number(node) / 10) === area && !target.defeated && Number(target.roleId) > 0).sort((a, b) => Number(a[0]) - Number(b[0]));
+      const candidates = Object.entries(board.defenders).filter(([node, target]) => Math.ceil(Number(node) / 10) === area && Number(target?.roleId) > 0 && !target.defeated).sort((a, b) => Number(a[0]) - Number(b[0]));
       for (const [nodeId, defender] of candidates) {
         checkDay();
         let enemy;
         try { enemy = await read('club_gettargetteam', { targetId: defender.roleId }, 5000); }
-        catch (error) { if (error.crossDay || error.stopped) throw error; log(`目标${defender.name || nodeId}数据不可用：${error.message}`, 'warning'); continue; }
-        if (!enemy || typeof enemy !== 'object') continue;
+        catch (error) {
+          if (error.crossDay || error.stopped) throw error;
+          unavailable = true;
+          log(`目标${defender.name || nodeId}数据不可用：${error.message}`, 'warning');
+          continue;
+        }
+        if (!enemy || typeof enemy !== 'object') { unavailable = true; continue; }
         const key = targetKey(nodeId, defender, ours, enemy);
         if (unstable.has(key)) continue;
         let victories = 0;
         for (let i = 0; i < 3; i++) {
-          if (await spar(defender.roleId) !== true) break;
+          const won = await spar(defender.roleId);
+          if (won === null) unavailable = true;
+          if (won !== true) break;
           victories++;
           if (i < 2) await wait(500);
         }
         log(`区域${area} ${defender.name || nodeId}：模拟连续获胜 ${victories}/3`, 'info');
-        if (victories === 3) return { nodeId, defender, enemy, key };
+        if (victories === 3) return { target: { nodeId, defender, enemy, key } };
       }
-      log(`区域${area}全部目标已评估，无合格目标，检查下一区域`, 'info');
+      log(`区域${area}暂未找到合格目标，检查下一区域`, 'info');
     }
-    return null;
+    return { unavailable };
   }
   try {
     board = await readBoard();
-    if (!board.opponent) { reason = '今日非营地比赛日'; return { status: 'skip', reason, camp: stats }; }
-    if (stats.quotaConfirmed) return { status: 'ok', reason: '服务端确认今日挑战次数已用尽，本轮无需新增挑战', camp: stats };
+    if (!board.opponent) { reason = '服务端未返回本账号今日的营地对手'; return { status: 'skip', reason, camp: stats }; }
+    if (stats.quotaConfirmed) return { status: 'skip', reason: '今日次数已用完', camp: stats };
     let ours = await readFormation();
     originalSlot = ours.slot;
     const desired = String(settings.arenaFormation || 1);
@@ -150,7 +161,7 @@ export async function runCampChallenge({ send, settings = {}, stopped = () => fa
       ours = await readFormation();
       if (ours.slot !== desired) throw new Error('阵容切换未得到服务端确认');
     }
-    let unstableRounds = 0;
+    let noProgressRounds = 0;
     while (!stats.quotaConfirmed) {
       checkDay();
       board = await readBoard();
@@ -158,20 +169,21 @@ export async function runCampChallenge({ send, settings = {}, stopped = () => fa
       if (!board.opponent) { reason = '比赛对手已不可用，保留剩余机会'; break; }
       ours = await readFormation();
       if (ours.slot !== desired) throw new Error('存档阵容发生变化，已停止');
-      const target = await choose(ours);
-      if (!target) { reason = '无三局模拟全胜的合格目标，保留剩余机会'; break; }
+      const { target, unavailable } = await choose(ours);
+      if (!target) {
+        reason = unavailable ? '部分目标数据或模拟结果未确认，保留剩余机会' : '无三局模拟全胜的合格目标，保留剩余机会';
+        break;
+      }
       const fresh = await readBoard();
       const currentOurs = await readFormation();
       const currentDefender = fresh.defenders[target.nodeId];
       if (stats.quotaConfirmed) break;
-      const targetChanged = !currentDefender || currentDefender.defeated || JSON.stringify(currentDefender) !== JSON.stringify(target.defender);
+      const targetChanged = !currentDefender || currentDefender.defeated || targetState(currentDefender) !== targetState(target.defender);
       const enemy = targetChanged ? null : await read('club_gettargetteam', { targetId: currentDefender.roleId }, 5000);
       if (targetChanged || currentOurs.fingerprint !== ours.fingerprint || targetKey(target.nodeId, currentDefender, currentOurs, enemy) !== target.key) {
-        if (++unstableRounds >= 2) { reason = '连续两轮阵容或目标状态变化，停止并保留机会'; break; }
+        if (++noProgressRounds >= 2) { reason = '连续两轮阵容或目标状态变化且无有效进展，保留机会'; break; }
         continue;
       }
-      unstableRounds = 0;
-      checkDay();
       const battle = { nodeId: Number(target.nodeId), roleId: String(currentDefender.roleId), name: currentDefender.name || String(target.nodeId), simulatedWins: 3 };
       let outcome = null; let attackError = null;
       stats.stateConfirmed = false; stats.finalUsed = null; stats.remaining = null;
@@ -182,14 +194,26 @@ export async function runCampChallenge({ send, settings = {}, stopped = () => fa
       if (attackError && exhausted(attackError)) {
         stats.quotaConfirmed = true; stats.stateConfirmed = true; stats.finalUsed = fresh.used; stats.remaining = 0; reason = '服务端确认挑战次数已用尽'; break;
       }
-      if (attackError?.crossDay || attackError?.stopped) throw attackError;
+      if (attackError?.crossDay || attackError?.stopped) {
+        stats.stateConfirmed = true;
+        stats.finalUsed = fresh.used;
+        stats.remaining = Math.max(0, MAX_ATTACKS - fresh.used);
+        throw attackError;
+      }
       if (attackError && rejected(attackError) && !staleTarget(attackError)) {
         reason = `服务端拒绝挑战：${attackError.message}`; fatal = true;
         const checked = await verify(fresh); board = checked.board; break;
       }
       if (attackError && staleTarget(attackError)) {
-        const checked = await verify(fresh); board = checked.board;
-        if (!checked.changed) { reason = '目标已变化，但连续两轮无法确认新状态'; break; }
+        const checked = await verify(fresh, (before, after) => usedIncreased(before, after) ||
+          targetState(before.defenders[target.nodeId]) !== targetState(after.defenders[target.nodeId]));
+        board = checked.board;
+        if (usedIncreased(fresh, board)) {
+          noProgressRounds = 0;
+        } else if (++noProgressRounds >= 2) {
+          reason = '连续两轮目标变化且无有效进展，保留剩余机会';
+          break;
+        }
         continue;
       }
       if (outcome === true) { stats.wins++; battle.status = 'ok'; }
@@ -198,9 +222,27 @@ export async function runCampChallenge({ send, settings = {}, stopped = () => fa
       battle.reason = attackError?.message;
       stats.battles.push(battle);
       log(`实战${battle.name}：${outcome === true ? '胜利' : outcome === false ? '失败' : '结果未确认'}`, outcome === true ? 'success' : 'warning');
-      const checked = await verify(fresh); board = checked.board;
+      const checked = await verify(fresh, (before, after) => {
+        if (usedIncreased(before, after)) return true;
+        // A defeat may increase the target's failure counter without consuming a chance.
+        const defenderAfter = after.defenders[target.nodeId];
+        return outcome === false && defenderAfter && String(defenderAfter.roleId) === String(currentDefender.roleId) &&
+          defenderAfter.failCnt > (currentDefender.failCnt || 0);
+      });
+      board = checked.board;
+      if (checked.changed) {
+        noProgressRounds = 0;
+        stats.confirmedBattles++;
+        stats.usedThisRun += Math.max(0, board.used - fresh.used);
+      }
       if (outcome === null) { reason = '实战结果未确认，已复核服务端状态，禁止自动重发'; break; }
-      if (!checked.changed) { reason = stats.stateConfirmed ? '连续两轮复核无进展，保留机会并停止' : '连续两轮无法读取战后状态，停止并保留机会'; break; }
+      if (!checked.changed) {
+        stats.quotaConfirmed = false;
+        reason = stats.stateConfirmed ? '连续两轮复核无进展，保留机会并停止' : '连续两轮无法读取战后状态，停止并保留机会';
+        battle.status = 'unverified';
+        battle.reason = reason;
+        break;
+      }
     }
     if (!reason && stats.quotaConfirmed) reason = '服务端确认今日挑战次数已用尽';
   } catch (error) {
@@ -212,7 +254,10 @@ export async function runCampChallenge({ send, settings = {}, stopped = () => fa
       catch (error) { log(`还原阵容失败：${error.message}`, 'warning'); reason += `；还原阵容失败：${error.message}`; fatal = true; }
     }
   }
-  const status = stats.unknown || !stats.stateConfirmed ? 'unverified' : stats.losses ? (stats.wins ? 'partial' : 'error') : fatal ? (stats.wins ? 'partial' : 'error') : stats.quotaConfirmed ? 'ok' : 'incomplete';
+  const status = stats.unknown || !stats.stateConfirmed ? 'unverified'
+    : stats.losses || fatal ? (stats.wins ? 'partial' : 'error')
+    : !stats.quotaConfirmed ? 'incomplete'
+    : stats.confirmedBattles ? 'ok' : 'skip';
   log(`${reason}；确认胜利${stats.wins}，失败${stats.losses}，未确认${stats.unknown}，剩余${stats.remaining ?? '未知'}`, status === 'ok' ? 'success' : 'warning');
   return { status, reason, camp: stats };
 }

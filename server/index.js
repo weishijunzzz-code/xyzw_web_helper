@@ -4,6 +4,9 @@ import { createServer } from 'http';
 import { WebSocketServer } from 'ws';
 import { db } from './lib/db.js';
 import { GameManager } from './lib/gameManager.js';
+import { SCHEDULED_COMMAND_INTERVAL_MS } from './lib/accountSessions.js';
+import { DAILY_REWARD_VERSION } from './lib/dailyRewards.js';
+import { MAX_CLOUD_ACCOUNT_CONCURRENCY } from '../src/utils/cloudTaskConcurrency.js';
 import { PushService } from './lib/pushService.js';
 import { PushLevelService } from './lib/pushLevelService.js';
 import { authMiddleware, verifyToken } from './lib/auth.js';
@@ -39,20 +42,21 @@ const pushLevelService = new PushLevelService(gameManager, pushService);
 const saltFieldService = new SaltFieldService(gameManager, pushService, db);
 const forceOnlineService = new ForceOnlineService(gameManager, pushService, db);
 // 断线钩子：被顶下线时，强制在线的号立即重连抢回
-gameManager.onDisconnectHook = (tokenId) => forceOnlineService.onDisconnected(tokenId);
+gameManager.onDisconnectHook = (tokenId, _event, userId) => forceOnlineService.onDisconnected(tokenId, userId);
 
 app.use('/api/auth', authRoutes(db));
 app.use('/api/token', authMiddleware, tokenRoutes(db, gameManager));
 app.use('/api/task', authMiddleware, taskRoutes(gameManager));
 app.use('/api/status', authMiddleware, statusRoutes(gameManager));
 app.use('/api/settings', authMiddleware, settingsRoutes(db));
-app.use('/api/scheduled-tasks', authMiddleware, scheduledTaskRoutes(db, gameManager));
 app.use('/api/push-level', authMiddleware, pushLevelRoutes(pushLevelService, db));
 app.use('/api/salt-field', authMiddleware, saltFieldRoutes(saltFieldService));
 app.use('/api/force-online', authMiddleware, forceOnlineRoutes(forceOnlineService));
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', uptime: process.uptime(), ready: gameManager.ready });
+  res.set('Cache-Control', 'no-store').json({ status: 'ok', uptime: process.uptime(), ready: gameManager.ready,
+    scheduledCommandIntervalMs: SCHEDULED_COMMAND_INTERVAL_MS, scheduledMaxConcurrentAccounts: MAX_CLOUD_ACCOUNT_CONCURRENCY,
+    dailyRewardVersion: DAILY_REWARD_VERSION });
 });
 
 // 生产模式：托管前端构建产物（开发时 vite dev 独立跑 :3000）
@@ -61,17 +65,18 @@ import { existsSync } from 'fs';
 import { fileURLToPath } from 'url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
-if (existsSync(path.join(DIST_DIR, 'index.html'))) {
-  app.use(express.static(DIST_DIR));
-  // SPA fallback：非 API/WS 路径全部回退到 index.html
-  app.get(/^(?!\/api\/|\/ws$).*/, (_req, res) => {
-    res.sendFile(path.join(DIST_DIR, 'index.html'));
-  });
-  console.log('[server] 前端静态资源已托管:', DIST_DIR);
-}
-
 async function start() {
   await gameManager.init();
+  app.use('/api/scheduled-tasks', authMiddleware, scheduledTaskRoutes(db, gameManager));
+
+  if (existsSync(path.join(DIST_DIR, 'index.html'))) {
+    app.use(express.static(DIST_DIR));
+    // SPA fallback：非 API/WS 路径全部回退到 index.html
+    app.get(/^(?!\/api\/|\/ws$).*/, (_req, res) => {
+      res.sendFile(path.join(DIST_DIR, 'index.html'));
+    });
+    console.log('[server] 前端静态资源已托管:', DIST_DIR);
+  }
 
   // 盐场创地定时：每周六 20:00 触发（北京时间），runner 内部跑到 20:30 自动停
   try {

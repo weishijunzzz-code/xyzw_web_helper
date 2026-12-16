@@ -1,11 +1,12 @@
 import naive from "naive-ui";
 import { createPinia } from "pinia";
-import { createApp, nextTick } from "vue";
+import { createApp } from "vue";
 import App from "./App.vue";
 
 import { initAccent } from "./composables/useAccent";
 import { initTheme } from "./composables/useTheme";
 import router from "./router";
+import { initRuntimePlatform } from "./utils/runtimePlatform";
 import "@arco-design/web-vue/dist/arco.css";
 import "virtual:uno.css";
 import "./assets/styles/design-tokens.scss";
@@ -30,6 +31,8 @@ import "./xyzw/cocos2d-js-min.js";
 
 import "./xyzw/index.js";
 
+initRuntimePlatform();
+
 // 创建应用实例
 const app = createApp(App);
 
@@ -43,18 +46,10 @@ initTheme();
 initAccent();
 document.documentElement.classList.toggle("reduce-motion", localStorage.getItem("theme-animations") === "false");
 
-// 检测是否是 Capacitor (APK) 环境
-const isCapacitor = () => {
-  return typeof (window).Capacitor !== 'undefined' && (window).Capacitor.isNativePlatform();
-};
-
 // Keep the HTML retry control available until the initial route can render.
-router.isReady().then(async () => {
+router.isReady().then(() => {
   app.mount("#app");
   document.dispatchEvent(new Event("app:mounted"));
-
-  await nextTick();
-  if (isCapacitor()) document.body.classList.add('capacitor-app');
 }).catch((error) => {
   console.error("应用启动失败", error);
   document.dispatchEvent(new Event("app:startup-error"));

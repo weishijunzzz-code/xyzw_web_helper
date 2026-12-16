@@ -243,6 +243,17 @@ if ($serviceExists -and -not $Install) {
     $backendNode = $registeredNode
 }
 
+Push-Location $ServerDir
+try {
+    $versionProbe = "import { DAILY_REWARD_VERSION } from './lib/dailyRewards.js'; console.log(DAILY_REWARD_VERSION)"
+    $expectedRewardVersion = & $backendNode --input-type=module -e $versionProbe
+    if ($LASTEXITCODE -ne 0 -or $expectedRewardVersion -cnotmatch '^[0-9a-f]{64}$') {
+        throw '读取待发布的日常领奖版本失败。'
+    }
+} finally {
+    Pop-Location
+}
+
 # [2/5] 前端构建
 Write-Host "`n[2/5] 安装前端依赖并构建..." -ForegroundColor Yellow
 Push-Location $ProjectDir
@@ -357,16 +368,28 @@ if ($serviceExists -and -not $Install) {
 
 # [5/5] 健康检查
 Write-Host "`n[5/5] 健康检查..." -ForegroundColor Yellow
+$observedHealth = $null
 for ($attempt = 0; $attempt -lt 15; $attempt++) {
     $health = $null
     try { $health = Invoke-RestMethod "http://localhost:$Port/api/health" -TimeoutSec 3 }
     catch { }
-    if ($health.status -eq 'ok' -and $health.ready -eq $true) {
-        Write-Host "服务健康: status=$($health.status), ready=$($health.ready)" -ForegroundColor Green
+    if ($health) { $observedHealth = $health }
+    if ($health.status -eq 'ok' -and $health.ready -eq $true -and $health.dailyRewardVersion -ceq $expectedRewardVersion) {
+        Write-Host "服务健康: ready=$($health.ready), dailyRewardVersion=$($health.dailyRewardVersion)" -ForegroundColor Green
         Write-Host "`n发布完成！访问 http://localhost:$Port" -ForegroundColor Green
         exit 0
     }
     Start-Sleep -Seconds 2
+}
+if ($observedHealth -and $observedHealth.dailyRewardVersion -cne $expectedRewardVersion) {
+    $parametersPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName\Parameters"
+    $actualDir = Get-ItemPropertyValue -LiteralPath $parametersPath -Name AppDirectory -ErrorAction SilentlyContinue
+    if (-not $actualDir) {
+        $application = Get-ItemPropertyValue -LiteralPath $parametersPath -Name Application -ErrorAction SilentlyContinue
+        $actualDir = if ($application) { Split-Path -Parent $application.Trim('"') } else { '未读取到服务目录' }
+    }
+    $observedVersion = if ($observedHealth.dailyRewardVersion) { $observedHealth.dailyRewardVersion } else { '未返回版本' }
+    throw "日常领奖版本不符。端口 $Port 返回 $observedVersion，预期 $expectedRewardVersion。Windows 服务目录「$actualDir」，本次发布目录「$ServerDir」。"
 }
 Get-Content (Join-Path $LogDir "service-err.log") -Tail 20 -ErrorAction SilentlyContinue
 throw "服务健康检查未通过，请检查端口 $Port 和日志目录 $LogDir。"

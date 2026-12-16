@@ -6,6 +6,40 @@
 import { FISH_TARGET, ARENA_TARGET } from "./constants.js";
 import { getDailyFreeArenaRemaining } from "../../../src/utils/dailyArena.js";
 
+async function readArenaAttempts(tokenStore, tokenId) {
+  const response = await tokenStore.sendGetRoleInfo(tokenId);
+  const role = response?.role ?? response?.body?.role ?? response?.data?.role;
+  if (!role) throw new Error('无法读取竞技场角色状态');
+  const quantity = Number(role.items?.[1007]?.quantity ?? 0);
+  const tickets = role.items && Number.isInteger(quantity) && quantity >= 0 ? quantity : null;
+  let free = null;
+  try { free = getDailyFreeArenaRemaining(role); }
+  catch { /* 角色数据未提供可确认的免费次数。 */ }
+  const dailyTime = Number(role.dailyTask?.dailyTime);
+  return { free, tickets, dailyTime: dailyTime > 0 ? dailyTime : null };
+}
+
+async function verifyArenaFight(before, readAttempts, delay) {
+  let reason;
+  for (let check = 0; check < 2; check++) {
+    await new Promise(resolve => setTimeout(resolve, delay));
+    try {
+      const latest = await readAttempts();
+      if (before.dailyTime && latest.dailyTime && before.dailyTime !== latest.dailyTime) {
+        return { reason: '游戏已重置每日任务，无法确认本场次数' };
+      }
+      const sameDay = before.dailyTime && before.dailyTime === latest.dailyTime;
+      const usedFree = sameDay && before.free !== null && latest.free !== null && latest.free < before.free;
+      const usedTicket = before.tickets !== null && latest.tickets !== null && latest.tickets < before.tickets;
+      if (usedFree || usedTicket) return { latest };
+      reason = '游戏未确认免费次数或门票变化';
+    } catch (error) {
+      reason = `复查竞技场次数失败：${error.message}`;
+    }
+  }
+  return { reason };
+}
+
 /**
  * 创建竞技场、补齐类任务执行器
  * @param {Object} deps - 依赖项
@@ -39,170 +73,92 @@ export function createTasksArena(deps) {
    * 一键竞技场战斗3次
    */
   const batcharenafight = async () => {
-    if (selectedTokens.value.length === 0) return;
+    if (!selectedTokens.value.length) return;
     isRunning.value = true;
     shouldStop.value = false;
+    deps.accountOutcomes ||= {};
 
-    selectedTokens.value.forEach((id) => {
-      tokenStatus.value[id] = "waiting";
-    });
-
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
-      tokenStatus.value[tokenId] = "running";
-      const token = tokens.value.find((t) => t.id === tokenId);
-      // 加载该Token的独立配置，如果未找到则回退到currentSettings(虽然可能不准确，但作为最后的兜底)
-      const tokenSettings = (await loadSettings?.(tokenId)) || currentSettings;
-      
-      try {
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== 开始一键竞技场战斗: ${token.name} ===`,
-          type: "info",
-        });
-        await ensureConnection(tokenId);
-        if (shouldStop.value) return;
-
-        const role = (await tokenStore.sendGetRoleInfo(tokenId))?.role;
-        const ticketCount = Number(role?.items?.[1007]?.quantity) || 0;
-        let freeCount = 0;
+    try {
+      await Promise.all(selectedTokens.value.map(async tokenId => {
+        tokenStatus.value[tokenId] = 'running';
+        const arena = { planned: null, confirmed: 0 };
+        const outcome = { status: 'unverified', reason: '竞技场未确认', arena };
+        const readAttempts = () => readArenaAttempts(tokenStore, tokenId);
+        const send = (command, params = {}, timeout) => tokenStore.sendMessageWithPromise(tokenId, command, params, timeout);
+        let originalFormation;
+        let switched = false;
         try {
-          freeCount = getDailyFreeArenaRemaining(role);
-        } catch {
-          // An older role response can omit the timestamp. Only use known tickets.
-        }
-        const fights = Math.min(3, freeCount + ticketCount);
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: "竞技场剩余免费 " + freeCount + " 次，门票 " + ticketCount + " 张，本次计划 " + fights + " 次",
-          type: "info",
-        });
-        if (!fights || shouldStop.value) {
-          tokenStatus.value[tokenId] = "completed";
-          return;
-        }
-
-        const teamInfo = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "presetteam_getinfo",
-          {},
-          5000,
-        );
-        if (!teamInfo || !teamInfo.presetTeamInfo) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `阵容信息异常: ${JSON.stringify(teamInfo)}`,
-            type: "warning",
-          });
-        }
-
-        const currentFormation = teamInfo?.presetTeamInfo?.useTeamId;
-        let Isswitching = false;
-        if (currentFormation === tokenSettings.arenaFormation) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `当前已是阵容${tokenSettings.arenaFormation}，无需切换`,
-            type: "info",
-          });
-        } else {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "presetteam_saveteam",
-            { teamId: tokenSettings.arenaFormation },
-            5000,
-          );
-          Isswitching = true;
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `成功切换到阵容${tokenSettings.arenaFormation}`,
-            type: "info",
-          });
-        }
-        
-        if (!shouldStop.value) {
-          await tokenStore.sendMessageWithPromise(tokenId, "arena_startarea", {});
-        }
-
-        for (let i = 0; i < fights; i++) {
-          if (shouldStop.value) break;
-          let targets;
-          try {
-            targets = await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "arena_getareatarget",
-              {},
-            );
-          } catch (err) {
-            message.error(`获取竞技场目标失败：${err.message}`);
-            break;
+          await ensureConnection(tokenId);
+          let attempts = await readAttempts();
+          arena.planned = Math.min(3, (attempts.free ?? 0) + (attempts.tickets ?? 0));
+          if (!arena.planned) {
+            const known = attempts.free !== null && attempts.tickets !== null;
+            outcome.status = known ? 'skip' : 'unverified';
+            outcome.reason = known ? '没有可用免费次数或门票' : '无法确认可用免费次数或门票';
+            return;
           }
-          const targetId = pickArenaTargetId(targets);
-          if (!targetId) {
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 未找到可用的竞技场目标`,
-              type: "error",
-            });
-            break;
-          }
-          try {
-            await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "fight_startareaarena",
-              { targetId },
-            );
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 竞技场战斗 ${i + 1}/3`,
-              type: "info",
-            });
-            await new Promise((r) => setTimeout(r, delayConfig.battle));
-          } catch (e) {
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 竞技场对决失败: ${e.message || "未知错误"}`,
-              type: "error",
-            });
-          }
-        }
-        await new Promise((r) => setTimeout(r, delayConfig.battle));
-        if (Isswitching) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "presetteam_saveteam",
-            { teamId: currentFormation },
-            5000,
-          );
-        }
-        tokenStatus.value[tokenId] = "completed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== ${token.name} 竞技场战斗已完成 ===`,
-          type: "success",
-        });
-      } catch (error) {
-        console.error(error);
-        tokenStatus.value[tokenId] = "failed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 一键竞技场战斗失败: ${error.message || "未知错误"}`,
-          type: "error",
-        });
-      } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
-          type: "info",
-        });
-      }
-    });
 
-    await Promise.all(taskPromises);
-    isRunning.value = false;
-    currentRunningTokenId.value = null;
-    message.success("批量竞技场战斗结束");
+          const settings = (await loadSettings?.(tokenId)) || currentSettings.value;
+          const targetFormation = Number(settings?.arenaFormation ?? currentSettings.value?.arenaFormation ?? 1);
+          const teamInfo = await send('presetteam_getinfo', {}, 5000);
+          originalFormation = Number(teamInfo?.presetTeamInfo?.useTeamId);
+          if (!Number.isInteger(originalFormation) || originalFormation <= 0) throw new Error('无法确认原竞技场阵容');
+          if (originalFormation !== targetFormation) {
+            await send('presetteam_saveteam', { teamId: targetFormation }, 5000);
+            switched = true;
+          }
+          await send('arena_startarea');
+
+          while (arena.confirmed < arena.planned) {
+            if (shouldStop.value || !(attempts.free > 0 || attempts.tickets > 0)) {
+              outcome.status = 'incomplete';
+              outcome.reason = shouldStop.value ? '竞技场已停止' : '剩余免费次数或门票不足';
+              return;
+            }
+            const targetId = pickArenaTargetId(await send('arena_getareatarget'));
+            if (!targetId) {
+              outcome.status = 'incomplete';
+              outcome.reason = '未找到可用的竞技场对手';
+              return;
+            }
+            let fightError;
+            try { await send('fight_startareaarena', { targetId }); }
+            catch (error) { fightError = error; }
+            if (fightError && /服务器错误|server error/i.test(fightError.message)) throw fightError;
+
+            const { latest, reason } = await verifyArenaFight(attempts, readAttempts, delayConfig.battle);
+            if (!latest) {
+              outcome.reason = fightError ? `${fightError.message}；${reason}` : reason;
+              return;
+            }
+            attempts = latest;
+            arena.confirmed++;
+          }
+          outcome.status = 'ok';
+          outcome.reason = `游戏已确认 ${arena.confirmed} 场竞技场战斗`;
+        } catch (error) {
+          outcome.status = arena.confirmed ? 'partial' : 'error';
+          outcome.reason = error.message;
+        } finally {
+          if (switched) {
+            try { await send('presetteam_saveteam', { teamId: originalFormation }, 5000); }
+            catch (error) {
+              if (outcome.status === 'ok') outcome.status = 'partial';
+              outcome.reason += `；还原阵容失败：${error.message}`;
+            }
+          }
+          deps.accountOutcomes[tokenId] = outcome;
+          tokenStatus.value[tokenId] = outcome.status === 'ok' ? 'completed' : outcome.status === 'skip' ? 'skipped' : 'failed';
+          const tokenName = tokens.value.find(token => token.id === tokenId)?.name || tokenId;
+          addLog({ time: new Date().toLocaleTimeString(), message: `${tokenName} 竞技场：${outcome.reason}`, type: outcome.status === 'ok' ? 'success' : 'info' });
+          tokenStore.closeWebSocketConnection(tokenId);
+          releaseConnectionSlot();
+        }
+      }));
+    } finally {
+      isRunning.value = false;
+      currentRunningTokenId.value = null;
+    }
   };
 
   /**

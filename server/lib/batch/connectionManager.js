@@ -248,20 +248,4 @@ export const calculateMonthProgress = () => {
   return Math.min(1, Math.max(0, dayOfMonth / daysInMonth));
 };
 
-/**
- * 竞技场目标ID选择
- * @param {object} targets - 目标列表
- * @returns {number|null} - 目标ID
- */
-export const pickArenaTargetId = (targets) => {
-  const candidate =
-    targets?.rankList?.[0] ||
-    targets?.roleList?.[0] ||
-    targets?.targets?.[0] ||
-    targets?.targetList?.[0] ||
-    targets?.list?.[0];
-
-  if (candidate?.roleId) return candidate.roleId;
-  if (candidate?.id) return candidate.id;
-  return targets?.roleId || targets?.id;
-};
+export { pickArenaTargetId } from '../../../src/utils/dailyArena.js';

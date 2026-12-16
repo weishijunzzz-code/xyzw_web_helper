@@ -99,13 +99,18 @@ export function createServerDeps(gameManager, db, userId, options = {}) {
   // tokenStore 适配层 - 包装 gameManager 的方法
   const tokenStore = {
     gameData: gameManager.gameData,
+    readInitialDailyRole: session?.readInitialDailyRole,
+    deferDailyCommand: session?.deferDailyCommand,
+    connectionRevision: session?.connectionRevision,
+    dailyClock: session?.dailyClock,
+    dailyMetrics: session?.dailyMetrics,
 
-    async sendMessageWithPromise(tokenId, cmd, params = {}, timeout = 8000) {
-      return session ? session.send(cmd, params, timeout) : gameManager.sendMessageWithPromise(tokenId, cmd, params, timeout);
+    async sendMessageWithPromise(tokenId, cmd, params = {}, timeout = 8000, options) {
+      return session ? session.send(cmd, params, timeout, options) : gameManager.sendMessageWithPromise(tokenId, cmd, params, timeout, { ...options, userId });
     },
 
     sendMessage(tokenId, cmd, params = {}) {
-      return session ? session.sendWithoutReply(cmd, params) : gameManager.sendMessage(tokenId, cmd, params);
+      return session ? session.sendWithoutReply(cmd, params) : gameManager.sendMessage(tokenId, cmd, params, { userId });
     },
 
     async createWebSocketConnection(tokenId) {
@@ -115,19 +120,19 @@ export function createServerDeps(gameManager, db, userId, options = {}) {
 
     closeWebSocketConnection(tokenId) {
       if (session) return;
-      gameManager.disconnect(tokenId);
+      gameManager.disconnect(tokenId, userId);
     },
 
     getWebSocketStatus(tokenId) {
-      return gameManager.getWebSocketStatus(tokenId);
+      return gameManager.getWebSocketStatus(tokenId, userId);
     },
 
-    async sendGetRoleInfo(tokenId) {
-      return session ? session.send('role_getroleinfo', {}, 10000) : gameManager.sendGetRoleInfo(tokenId);
+    async sendGetRoleInfo(tokenId, options) {
+      return session ? session.send('role_getroleinfo', {}, 10000, options) : gameManager.sendGetRoleInfo(tokenId, userId);
     },
 
     setBattleVersion(tokenId, version) {
-      gameManager.setBattleVersion(tokenId, version);
+      gameManager.setBattleVersion(tokenId, version, userId);
     },
 
     selectToken(tokenId) {
@@ -138,15 +143,15 @@ export function createServerDeps(gameManager, db, userId, options = {}) {
   // ensureConnection - 连接 + 等待 + 初始化
   const ensureConnection = async (tokenId) => {
     if (session) return session.ensure();
-    const status = gameManager.getWebSocketStatus(tokenId);
+    const status = gameManager.getWebSocketStatus(tokenId, userId);
     if (status === 'connected') {
       // 验证连接是否真的活着
       try {
-        await gameManager.sendMessageWithPromise(tokenId, 'role_getroleinfo', {}, 10000);
+        await tokenStore.sendMessageWithPromise(tokenId, 'role_getroleinfo', {}, 10000);
         return; // 连接正常，不占新槽位
       } catch {
         addLog({ time: new Date().toLocaleTimeString(), message: `连接僵死，断开重连: ${tokenId}`, type: 'warning' });
-        gameManager.disconnect(tokenId);
+        gameManager.disconnect(tokenId, userId);
         await new Promise(r => setTimeout(r, 1000));
       }
     }
@@ -169,21 +174,21 @@ export function createServerDeps(gameManager, db, userId, options = {}) {
 
     // 完整初始化流程（与前端一致）
     try {
-      await gameManager.sendMessageWithPromise(tokenId, 'role_getroleinfo', {}, 10000);
+      await tokenStore.sendMessageWithPromise(tokenId, 'role_getroleinfo', {}, 10000);
     } catch {}
     try {
-      await gameManager.sendMessageWithPromise(tokenId, 'tower_getinfo', {}, 5000);
+      await tokenStore.sendMessageWithPromise(tokenId, 'tower_getinfo', {}, 5000);
     } catch {}
     try {
-      await gameManager.sendMessageWithPromise(tokenId, 'evotower_getinfo', {}, 5000);
+      await tokenStore.sendMessageWithPromise(tokenId, 'evotower_getinfo', {}, 5000);
     } catch {}
     try {
-      await gameManager.sendMessageWithPromise(tokenId, 'presetteam_getinfo', {}, 5000);
+      await tokenStore.sendMessageWithPromise(tokenId, 'presetteam_getinfo', {}, 5000);
     } catch {}
     try {
-      const levelResp = await gameManager.sendMessageWithPromise(tokenId, 'fight_startlevel', {}, 8000);
+      const levelResp = await tokenStore.sendMessageWithPromise(tokenId, 'fight_startlevel', {}, 8000);
       const ver = levelResp?.battleData?.version;
-      if (ver) gameManager.setBattleVersion(tokenId, ver);
+      if (ver) tokenStore.setBattleVersion(tokenId, ver);
     } catch {}
   };
 
