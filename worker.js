@@ -101,15 +101,24 @@ async function relayLsVerification(request, origin, upstreamUrl) {
 
 // 缓存策略：advanced mode (_worker.js) 下 public/_headers 不生效，缓存头必须在这里设置。
 // HTML 每次导航 revalidate（杜绝旧 HTML 引用已删除的旧 hash chunk）；
-// /assets/ 指纹化产物长缓存；其余未指纹化文件走平台默认。
+// /assets/ 指纹化产物长缓存；其余未指纹化文件保留平台默认。
+// 注意：ASSETS.fetch() 返回的 Response headers 不可变，直接 set 会抛错导致 500，
+// 必须像下面的 LS 分支一样重建 Response。
 function withCachePolicy(response, pathname) {
   const contentType = response.headers.get("Content-Type") || "";
+  let cacheControl = response.headers.get("Cache-Control") || "";
   if (/^text\/html\b/i.test(contentType)) {
-    response.headers.set("Cache-Control", "no-cache");
+    cacheControl = "no-cache";
   } else if (pathname.startsWith("/assets/")) {
-    response.headers.set("Cache-Control", "public, max-age=31536000, immutable");
+    cacheControl = "public, max-age=31536000, immutable";
   }
-  return response;
+  const headers = new Headers(response.headers);
+  headers.set("Cache-Control", cacheControl);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 export default {
@@ -267,8 +276,7 @@ export default {
       if (assetResponse.status === 404 && !url.pathname.includes('.')) {
         const fallbackRequest = new Request(new URL('/index.html', url.origin), request);
         const fallbackResponse = await env.ASSETS.fetch(fallbackRequest);
-        fallbackResponse.headers.set("Cache-Control", "no-cache");
-        return fallbackResponse;
+        return withCachePolicy(fallbackResponse, url.pathname);
       }
       if (markLsGame && assetResponse.status === 200 && /^text\/html\b/i.test(contentType)) {
         const marked = new globalThis.HTMLRewriter().on("html", {

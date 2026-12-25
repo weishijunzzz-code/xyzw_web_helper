@@ -34,7 +34,7 @@ test("Pages prevents caching asset 404s on HEAD requests", async () => {
   assert.equal(response.body, null);
 });
 
-test("Pages preserves the existing asset and mobile document responses", async () => {
+test("Pages applies cache policy to existing assets and mobile documents", async () => {
   const bundle = new Response("export {};", {
     headers: { "Content-Type": "application/javascript", "Cache-Control": "public, immutable" },
   });
@@ -52,8 +52,15 @@ test("Pages preserves the existing asset and mobile document responses", async (
     },
   };
 
-  assert.equal(await worker.fetch(new Request(`${origin}/assets/index-current.js`), env), bundle);
-  assert.equal(await worker.fetch(new Request(`${origin}/mobile/tokens?source=restore`), env), document);
+  const assetResponse = await worker.fetch(new Request(`${origin}/assets/index-current.js`), env);
+  assert.equal(assetResponse.status, 200);
+  assert.equal(assetResponse.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+  assert.equal(await assetResponse.text(), "export {};");
+
+  const docResponse = await worker.fetch(new Request(`${origin}/mobile/tokens?source=restore`), env);
+  assert.equal(docResponse.status, 200);
+  assert.equal(docResponse.headers.get("Cache-Control"), "no-cache");
+  assert.equal(await docResponse.text(), "<html>SPA</html>");
 });
 
 test("Pages preserves LS challenge headers without forwarding site credentials", async (t) => {
