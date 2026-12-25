@@ -140,10 +140,8 @@ import useIndexedDB from "@/hooks/useIndexedDB";
 import { g_utils } from "@/utils/bonProtocol";
 import { useTokenStore } from "@/stores/tokenStore";
 
-// 加载游戏加密模块（与网页端保持一致）
-import "@/xyzw/game-defines.js";
-import "@/xyzw/cocos2d-js-min.js";
-import "@/xyzw/index.js";
+// 游戏加密模块体积大（约 4MB），改为按需加载：进入页面时预加载，扫码登录前确保就绪
+import { ensureGameModules } from "@/utils/gameModules";
 
 const tokenStore = useTokenStore();
 const { storeArrayBuffer } = useIndexedDB();
@@ -359,6 +357,8 @@ const handleScanSuccess = async (code, nickname = "") => {
 
 // 获取加密数据
 const getEncryptedData = async (code) => {
+  // 扫码登录前确保游戏加密模块已加载（进入页面时已开始预加载）
+  await ensureGameModules();
   console.log('[getEncryptedData] Starting...');
   const payload = {
     gameId: "xyzwapp",
@@ -607,7 +607,10 @@ const resetQRCode = () => {
 // 获取服务器列表 - 使用从 @/utils/token 导入的 getServerList
 
 // 生命周期
-onMounted(() => {});
+onMounted(() => {
+  // 后台预加载游戏加密模块（不阻塞页面），用户扫码时通常已就绪
+  ensureGameModules().catch(() => {});
+});
 
 onUnmounted(() => {
   stopScanMonitoring();

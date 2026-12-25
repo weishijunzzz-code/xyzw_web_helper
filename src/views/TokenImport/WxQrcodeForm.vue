@@ -125,6 +125,7 @@ import { NCheckbox, NIcon, useMessage, NButton, NForm, NFormItem, NInput } from 
 import { getTokenId, transformToken, getServerList } from "@/utils/token";
 import useIndexedDB from "@/hooks/useIndexedDB";
 import { g_utils, bon } from "@/utils/bonProtocol";
+import { ensureGameModules } from "@/utils/gameModules";
 import {
   buildRoleBin,
   downloadBinFile,
@@ -713,6 +714,8 @@ const handleScanSuccess = async (code: string, nickname = "") => {
  * 请求Hortor登录接口，并用encodePayload加密
  */
 const getEncryptedData = async (code) => {
+  // 游戏加密模块体积大（约 4MB），进入页面时不加载，扫码登录时才按需加载
+  await ensureGameModules();
   const payload = {
     gameId: "xyzwapp",
     code,

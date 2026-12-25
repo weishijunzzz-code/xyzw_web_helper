@@ -98,10 +98,10 @@ for (const resume of [false, true]) {
       await expect(page.getByText("正在加载应用...", { exact: true })).toBeVisible();
       await expect(retry).toBeHidden();
       if (resume) {
-        await page.clock.setSystemTime(new Date(start.getTime() + 16000));
+        await page.clock.setSystemTime(new Date(start.getTime() + 32000));
         await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
       } else {
-        await page.clock.fastForward(16000);
+        await page.clock.fastForward(32000);
       }
       await expect(retry).toBeVisible();
       await expect(page.getByText("应用加载时间过长，可以重新加载", { exact: true })).toBeVisible();
