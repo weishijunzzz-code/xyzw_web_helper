@@ -44,6 +44,68 @@
     'use strict';
 
     const pcScriptTools = document.documentElement.hasAttribute('data-pc-script-tools');
+    const lsPagesRelay = document.documentElement.hasAttribute('data-ls-relay');
+    let lsVerificationStatus = '本轮还未发送 LS 设备验证';
+
+    // Configured Pages deployments forward LS verification to its original HTTP service.
+    if (lsPagesRelay) {
+      const verifyUrl = 'http://47.108.20.10/api/device-auth/free/verify';
+      const relayUrl = location.origin + '/api/ls/verify';
+      const matchesVerification = (method, url) =>
+        String(method).toUpperCase() === 'POST' && String(url) === verifyUrl;
+      const send = window.fetch;
+      const open = XMLHttpRequest.prototype.open;
+      let currentVerification = 0;
+
+      function updateVerification(message) {
+        lsVerificationStatus = message;
+        document.querySelectorAll('[data-ls-verification]').forEach(element => {
+          element.textContent = message;
+        });
+      }
+
+      function showVerification(attempt, status, result) {
+        if (attempt !== currentVerification) return;
+        const code = typeof result?.code === 'string' && /^[A-Z][A-Z_0-9]{1,39}$/.test(result.code)
+          ? `，${result.code}` : '';
+        const outcome = result?.success === true ? 'LS 原服务验证通过'
+          : result?.success === false ? 'LS 原服务拒绝验证'
+          : status ? 'LS 验证接口已响应' : 'LS 验证请求未收到响应';
+        updateVerification(status ? `${outcome}（HTTP ${status}${code}）` : outcome);
+      }
+
+      function startVerification() {
+        updateVerification('正在验证 LS 设备，等待响应');
+        return ++currentVerification;
+      }
+
+      window.fetch = function(input, options) {
+        const request = input instanceof Request ? input : null;
+        if (!matchesVerification(options?.method ?? request?.method, request?.url ?? input)) {
+          return send.call(window, input, options);
+        }
+        const attempt = startVerification();
+        const pending = send.call(window, request ? new Request(relayUrl, request) : relayUrl, options);
+        void pending.then(async response => {
+          let result;
+          try { result = await response.clone().json(); } catch {}
+          showVerification(attempt, response.status, result);
+        }, () => showVerification(attempt, 0));
+        return pending;
+      };
+
+      XMLHttpRequest.prototype.open = function(method, url, ...options) {
+        if (!matchesVerification(method, url)) return open.call(this, method, url, ...options);
+        const value = open.call(this, method, relayUrl, ...options);
+        const attempt = startVerification();
+        this.addEventListener('loadend', () => {
+          let result;
+          try { result = this.responseType === 'json' ? this.response : JSON.parse(this.responseText); } catch {}
+          showVerification(attempt, this.status, result);
+        }, { once: true });
+        return value;
+      };
+    }
 
     // ==================== 【极致模拟版 v2.3】Tampermonkey 运行时环境 ====================
     // 完整模拟 Tampermonkey/篡改猴 运行时环境，提供与真实油猴一样的 API 体验
@@ -1917,6 +1979,7 @@
       max-width: 90%;
       width: 320px;
       text-align: center;
+      white-space: pre-line;
       pointer-events: none;
     }
     
@@ -2238,390 +2301,117 @@
       }
     }
     
-    // ==================== IndexedDB 大文件存储类 ====================
-    // 解决 localStorage 5MB 限制问题，支持存储大型混淆脚本
+    const legacyMigrationId = '__xuehua_legacy_migrated__';
+
+    function readLegacyScripts() {
+      const entries = JSON.parse(localStorage.getItem('userScripts') || '[]');
+      return entries.map(script => {
+        if (!script.code?.startsWith('__CHUNKED__')) return script;
+        const code = localStorage.getItem(`userScript_code_${script.id}`);
+        return { ...script, code: code || '', _codeLost: !code };
+      });
+    }
+
     class ScriptStorage {
       constructor() {
-        this.dbName = 'XueHuaScriptDB';
-        this.dbVersion = 1;
-        this.storeName = 'scripts';
-        this.db = null;
-        this.isReady = false;
-        this.readyPromise = this.initDB();
-      }
-      
-      // 初始化 IndexedDB
-      async initDB() {
-        return new Promise((resolve, reject) => {
-          try {
-            const request = indexedDB.open(this.dbName, this.dbVersion);
-            
-            request.onerror = (event) => {
-              console.error('[ScriptStorage] IndexedDB 打开失败:', event.target.error);
-              // 降级到 localStorage
-              this.useFallback = true;
-              resolve(false);
-            };
-            
-            request.onsuccess = (event) => {
-              this.db = event.target.result;
-              this.isReady = true;
-              console.log('[ScriptStorage] IndexedDB 初始化成功');
-              resolve(true);
-            };
-            
-            request.onupgradeneeded = (event) => {
-              const db = event.target.result;
-              
-              // 创建脚本存储对象
-              if (!db.objectStoreNames.contains(this.storeName)) {
-                const store = db.createObjectStore(this.storeName, { keyPath: 'id' });
-                store.createIndex('name', 'name', { unique: false });
-                console.log('[ScriptStorage] 创建脚本存储表');
-              }
-            };
-          } catch (e) {
-            console.error('[ScriptStorage] IndexedDB 初始化异常:', e);
-            this.useFallback = true;
-            resolve(false);
-          }
+        this.ready = new Promise((resolve, reject) => {
+          const request = indexedDB.open('XueHuaScriptDB', 1);
+          request.onupgradeneeded = () => {
+            request.result.createObjectStore('scripts', { keyPath: 'id' });
+          };
+          request.onsuccess = () => {
+            const database = request.result;
+            database.onversionchange = () => database.close();
+            resolve(database);
+          };
+          request.onerror = () => reject(request.error);
         });
       }
-      
-      // 等待数据库就绪
-      async waitReady() {
-        await this.readyPromise;
-        return this.isReady;
-      }
-      
-      // 保存所有脚本
-      async saveScripts(scripts) {
-        await this.waitReady();
-        
-        // 如果 IndexedDB 不可用，使用 localStorage 降级方案
-        if (this.useFallback || !this.db) {
-          return this.saveToLocalStorage(scripts);
-        }
-        
+
+      async transact(mode, action) {
+        const database = await this.ready;
         return new Promise((resolve, reject) => {
-          try {
-            const transaction = this.db.transaction([this.storeName], 'readwrite');
-            const store = transaction.objectStore(this.storeName);
-            
-            // 先清空旧数据
-            const clearRequest = store.clear();
-            
-            clearRequest.onsuccess = () => {
-              // 逐个添加脚本
-              let addedCount = 0;
-              const totalCount = scripts.length;
-              
-              if (totalCount === 0) {
-                console.log('[ScriptStorage] 脚本列表为空，已清空存储');
-                resolve(true);
-                return;
-              }
-              
-              scripts.forEach(script => {
-                const addRequest = store.add(script);
-                
-                addRequest.onsuccess = () => {
-                  addedCount++;
-                  if (addedCount === totalCount) {
-                    console.log(`[ScriptStorage] 成功保存 ${totalCount} 个脚本到 IndexedDB`);
-                    // 同时保存元数据到 localStorage（不含代码，用于快速加载）
-                    this.saveMetadataToLocalStorage(scripts);
-                    resolve(true);
-                  }
-                };
-                
-                addRequest.onerror = (event) => {
-                  console.error('[ScriptStorage] 保存脚本失败:', script.name, event.target.error);
-                };
-              });
-            };
-            
-            clearRequest.onerror = (event) => {
-              console.error('[ScriptStorage] 清空存储失败:', event.target.error);
-              // 降级到 localStorage
-              this.saveToLocalStorage(scripts).then(resolve).catch(reject);
-            };
-            
-            transaction.onerror = (event) => {
-              console.error('[ScriptStorage] 事务失败:', event.target.error);
-              this.saveToLocalStorage(scripts).then(resolve).catch(reject);
-            };
-          } catch (e) {
-            console.error('[ScriptStorage] 保存异常:', e);
-            this.saveToLocalStorage(scripts).then(resolve).catch(reject);
-          }
+          const transaction = database.transaction('scripts', mode);
+          transaction.oncomplete = resolve;
+          transaction.onabort = () => reject(transaction.error || new Error('脚本保存已中止'));
+          action(transaction.objectStore('scripts'));
         });
       }
-      
-      // 保存元数据到 localStorage（不含代码，用于快速检测）
-      saveMetadataToLocalStorage(scripts) {
-        try {
-          const metadata = scripts.map(s => ({
-            id: s.id,
-            name: s.name,
-            version: s.version,
-            enabled: s.enabled,
-            iconHidden: s.iconHidden
-          }));
-          localStorage.setItem('userScripts_meta', JSON.stringify(metadata));
-        } catch (e) {
-          console.warn('[ScriptStorage] 保存元数据失败:', e);
-        }
-      }
-      
-      // 降级方案：分块保存到 localStorage
-      async saveToLocalStorage(scripts) {
-        try {
-          // 尝试直接保存
-          const data = JSON.stringify(scripts);
-          
-          // 检查大小（localStorage 限制约 5MB）
-          const sizeInMB = new Blob([data]).size / (1024 * 1024);
-          
-          if (sizeInMB > 4.5) {
-            console.warn(`[ScriptStorage] 数据过大 (${sizeInMB.toFixed(2)}MB)，尝试分块存储`);
-            return this.saveChunked(scripts);
-          }
-          
-          localStorage.setItem('userScripts', data);
-          console.log(`[ScriptStorage] 成功保存到 localStorage (${sizeInMB.toFixed(2)}MB)`);
-          return true;
-        } catch (e) {
-          if (e.name === 'QuotaExceededError' || e.code === 22) {
-            console.warn('[ScriptStorage] localStorage 空间不足，尝试分块存储');
-            return this.saveChunked(scripts);
-          }
-          console.error('[ScriptStorage] localStorage 保存失败:', e);
-          throw e;
-        }
-      }
-      
-      // 分块存储（将大脚本代码单独存储）
-      async saveChunked(scripts) {
-        try {
-          // 清理旧的分块数据
-          const keysToRemove = [];
-          for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i);
-            if (key && key.startsWith('userScript_code_')) {
-              keysToRemove.push(key);
+
+      async load() {
+        await this.transact('readwrite', store => {
+          const marker = store.get(legacyMigrationId);
+          marker.onsuccess = () => {
+            if (marker.result) return;
+            let legacyScripts;
+            try {
+              legacyScripts = readLegacyScripts();
+            } catch {
+              legacyScripts = [];
             }
-          }
-          keysToRemove.forEach(key => localStorage.removeItem(key));
-          
-          // 分离大脚本代码
-          const scriptsWithoutLargeCode = scripts.map(script => {
-            const codeSize = new Blob([script.code || '']).size;
-            
-            // 如果代码超过 100KB，单独存储
-            if (codeSize > 100 * 1024) {
-              // 尝试存储代码到单独的 key
-              try {
-                localStorage.setItem(`userScript_code_${script.id}`, script.code);
-                console.log(`[ScriptStorage] 大脚本 "${script.name}" 代码已分离存储 (${(codeSize/1024).toFixed(1)}KB)`);
-                return { ...script, code: `__CHUNKED__${script.id}` };
-              } catch (e) {
-                console.error(`[ScriptStorage] 无法存储大脚本 "${script.name}":`, e);
-                // 如果单个脚本都存不下，提示用户
-                throw new Error(`脚本 "${script.name}" 太大 (${(codeSize/1024/1024).toFixed(2)}MB)，无法存储。请考虑使用更小的脚本文件。`);
-              }
+            for (const script of legacyScripts) {
+              const existing = store.getKey(script.id);
+              existing.onsuccess = () => {
+                if (existing.result === undefined) store.put(script);
+              };
             }
-            
-            return script;
-          });
-          
-          localStorage.setItem('userScripts', JSON.stringify(scriptsWithoutLargeCode));
-          localStorage.setItem('userScripts_chunked', 'true');
-          console.log('[ScriptStorage] 分块存储完成');
-          return true;
-        } catch (e) {
-          console.error('[ScriptStorage] 分块存储失败:', e);
-          throw e;
-        }
-      }
-      
-      // 加载所有脚本
-      async loadScripts() {
-        await this.waitReady();
-        
-        // 优先从 IndexedDB 加载
-        if (!this.useFallback && this.db) {
-          const scripts = await this.loadFromIndexedDB();
-          if (scripts && scripts.length > 0) {
-            return scripts;
-          }
-        }
-        
-        // 从 localStorage 加载
-        return this.loadFromLocalStorage();
-      }
-      
-      // 从 IndexedDB 加载
-      async loadFromIndexedDB() {
-        return new Promise((resolve, reject) => {
-          try {
-            const transaction = this.db.transaction([this.storeName], 'readonly');
-            const store = transaction.objectStore(this.storeName);
-            const request = store.getAll();
-            
-            request.onsuccess = (event) => {
-              const scripts = event.target.result || [];
-              console.log(`[ScriptStorage] 从 IndexedDB 加载了 ${scripts.length} 个脚本`);
-              resolve(scripts);
-            };
-            
-            request.onerror = (event) => {
-              console.error('[ScriptStorage] IndexedDB 加载失败:', event.target.error);
-              resolve([]);
-            };
-          } catch (e) {
-            console.error('[ScriptStorage] IndexedDB 加载异常:', e);
-            resolve([]);
-          }
+            store.put({ id: legacyMigrationId });
+          };
         });
+        let rows;
+        await this.transact('readonly', store => {
+          const request = store.getAll();
+          request.onsuccess = () => { rows = request.result; };
+        });
+        return rows.filter(script => script.id !== legacyMigrationId);
       }
-      
-      // 从 localStorage 加载
-      loadFromLocalStorage() {
-        try {
-          const data = localStorage.getItem('userScripts');
-          if (!data) return [];
-          
-          let scripts = JSON.parse(data);
-          
-          // 检查是否有分块存储的代码
-          const isChunked = localStorage.getItem('userScripts_chunked') === 'true';
-          
-          if (isChunked) {
-            scripts = scripts.map(script => {
-              if (script.code && script.code.startsWith('__CHUNKED__')) {
-                const scriptId = script.code.replace('__CHUNKED__', '');
-                const code = localStorage.getItem(`userScript_code_${scriptId}`);
-                if (code) {
-                  console.log(`[ScriptStorage] 恢复分块存储的脚本代码: ${script.name}`);
-                  return { ...script, code };
-                } else {
-                  console.warn(`[ScriptStorage] 找不到脚本代码: ${script.name}`);
-                  return { ...script, code: '// 代码丢失' };
-                }
-              }
-              return script;
-            });
-          }
-          
-          console.log(`[ScriptStorage] 从 localStorage 加载了 ${scripts.length} 个脚本`);
-          return scripts;
-        } catch (e) {
-          console.error('[ScriptStorage] localStorage 加载失败:', e);
-          return [];
-        }
+
+      save(script) {
+        return this.transact('readwrite', store => store.put(script));
       }
-      
-      // 迁移旧数据到 IndexedDB
-      async migrateFromLocalStorage() {
-        await this.waitReady();
-        
-        if (this.useFallback || !this.db) return;
-        
-        try {
-          const scripts = this.loadFromLocalStorage();
-          if (scripts.length > 0) {
-            // 检查 IndexedDB 是否已有数据
-            const existingScripts = await this.loadFromIndexedDB();
-            if (existingScripts.length === 0) {
-              console.log('[ScriptStorage] 开始迁移数据到 IndexedDB...');
-              await this.saveScripts(scripts);
-              console.log('[ScriptStorage] 数据迁移完成');
-            }
-          }
-        } catch (e) {
-          console.error('[ScriptStorage] 数据迁移失败:', e);
-        }
+
+      remove(id) {
+        return this.transact('readwrite', store => store.delete(id));
       }
     }
-    
-    // 全局存储实例
-    const scriptStorage = new ScriptStorage();
-    
-    // 脚本管理类
+
     class ScriptManager {
       constructor() {
-        // 直接从 localStorage 加载脚本（支持分块存储）
-        this.scripts = this.loadScriptsFromStorage();
+        this.scripts = [];
         this.activeScripts = new Set();
+        this.startErrors = new Map();
+        this.storage = new ScriptStorage();
         this.dragManager = null;
         this.iconCheckInterval = null;
-        this.domObserver = null; // DOM变化观察器
+        this.domObserver = null;
         this.init();
       }
-      
-      // 从存储加载脚本（支持分块存储）
-      loadScriptsFromStorage() {
-        try {
-          const data = localStorage.getItem('userScripts');
-          console.log('[loadScripts] userScripts 数据:', data ? `${data.length} 字符` : '空');
-          
-          if (!data) {
-            console.log('[loadScripts] 没有找到已保存的脚本');
-            return [];
-          }
-          
-          let scripts = JSON.parse(data);
-          console.log('[loadScripts] 解析到', scripts.length, '个脚本');
-          
-          // 检查是否有分块存储的代码需要恢复
-          const isChunked = localStorage.getItem('userScripts_chunked') === 'true';
-          console.log('[loadScripts] 分块存储标记:', isChunked);
-          
-          // 恢复分块存储的代码
-          scripts = scripts.map(script => {
-            // 检查代码是否是分块存储的标记
-            if (script.code && typeof script.code === 'string' && script.code.startsWith('__CHUNKED__')) {
-              const scriptId = script.code.replace('__CHUNKED__', '');
-              const codeKey = `userScript_code_${scriptId}`;
-              const code = localStorage.getItem(codeKey);
-              console.log(`[loadScripts] 尝试恢复脚本 "${script.name}" 的代码, key: ${codeKey}, 找到: ${code ? '是' : '否'}`);
-              
-              if (code) {
-                console.log(`[loadScripts] 成功恢复脚本代码: ${script.name} (${code.length} 字符)`);
-                return { ...script, code };
-              } else {
-                console.warn(`[loadScripts] 找不到脚本代码: ${script.name}, key: ${codeKey}`);
-                return { ...script, code: '// 代码丢失，请重新导入脚本', _codeLost: true };
-              }
-            }
-            return script;
-          });
-          
-          // 打印每个脚本的状态
-          scripts.forEach((s, i) => {
-            const codeLen = s.code ? s.code.length : 0;
-            const isLost = s._codeLost ? ' [代码丢失]' : '';
-            console.log(`[loadScripts] 脚本${i+1}: ${s.name}, enabled: ${s.enabled}, code: ${codeLen}字符${isLost}`);
-          });
-          
-          console.log(`[loadScripts] 成功加载 ${scripts.length} 个脚本`);
-          return scripts;
-        } catch (e) {
-          console.error('[loadScripts] 加载脚本失败:', e);
-          return [];
-        }
-      }
-      
-      init() {
+
+      async init() {
         this.createUI();
         this.bindEvents();
+        this.initDrag();
+        if (this.waitsForGame()) {
+          window.addEventListener('pc-game-startup-settled', () => {
+            this.loadActiveScripts();
+            this.renderScriptList();
+          }, { once: true });
+        }
+        const importButton = document.getElementById('import-script-btn');
+        importButton.disabled = true;
+        try {
+          this.scripts = await this.storage.load();
+          importButton.disabled = false;
+        } catch (error) {
+          console.error('[雪花] 无法打开脚本存储', error);
+          try { this.scripts = readLegacyScripts(); } catch {}
+          this.showMessage('浏览器脚本存储无法打开，请刷新后重试。', 'error', 0);
+        }
         this.renderScriptList();
         this.loadActiveScripts();
-        this.initDrag();
-        this.applyHiddenIcons(); // 应用隐藏图标状态
+        this.applyHiddenIcons();
       }
-      
+
       createUI() {
         // 创建工具开关按钮
         const toggleBtn = document.createElement('button');
@@ -2648,7 +2438,7 @@
               <h4>已导入脚本</h4>
               <div id="script-list" class="script-list"></div>
             </div>
-            <div id="script-message" class="script-message"></div>
+            <div id="script-message" class="script-message" role="status"></div>
           </div>
         `;
         document.body.appendChild(container);
@@ -2816,7 +2606,7 @@
         }
       }
       
-      showMessage(message, type = 'info') {
+      showMessage(message, type = 'info', duration = 3000) {
         const messageEl = document.getElementById('script-message');
         if (!messageEl) return;
         
@@ -2826,10 +2616,13 @@
         messageEl.classList.remove('hide');
         messageEl.classList.add('show');
         
-        setTimeout(() => {
-          messageEl.classList.remove('show');
-          messageEl.classList.add('hide');
-        }, 3000);
+        clearTimeout(this.messageTimer);
+        if (duration) {
+          this.messageTimer = setTimeout(() => {
+            messageEl.classList.remove('show');
+            messageEl.classList.add('hide');
+          }, duration);
+        }
       }
       
       showConfirm(message, onConfirm, onCancel) {
@@ -2971,102 +2764,47 @@
         }, 50);
       }
       
-      handleFileSelect(files) {
-        if (files.length === 0) return;
-        
-        let importedCount = 0;
-        let failedCount = 0;
-        const totalFiles = files.length;
-        
-        console.log('开始处理文件导入:', files.length, '个文件');
-        
-        for (let file of files) {
-          console.log('开始读取文件:', file.name, file.type);
-          
-          const fileExt = file.name.split('.').pop().toLowerCase();
-          const mimeType = file.type;
-          
-          const isJsFile = fileExt === 'js' || 
-                          mimeType === 'application/javascript' || 
-                          mimeType === 'text/javascript' ||
-                          mimeType === 'application/x-javascript' ||
-                          mimeType === 'application/ecmascript' ||
-                          mimeType === 'text/ecmascript' ||
-                          (mimeType === '' && (fileExt === 'js' || file.name.includes('.js')));
-          
-          const isTxtFile = fileExt === 'txt' || 
-                           mimeType === 'text/plain' ||
-                           mimeType.startsWith('text/');
-          
-          if (!isJsFile && !isTxtFile) {
-            console.warn('不支持的文件类型:', file.name, 'MIME类型:', mimeType, '扩展名:', fileExt);
-            this.showMessage(`仅支持导入.js和.txt文件，${file.name}（类型：${mimeType || fileExt}）不支持`, 'error');
-            failedCount++;
-            continue;
+      async handleFileSelect(files) {
+        const selected = Array.from(files || []);
+        if (!selected.length) return;
+
+        const importButton = document.getElementById('import-script-btn');
+        if (importButton.disabled) return;
+        importButton.disabled = true;
+        this.showMessage(`正在导入 ${selected.length} 个脚本…`, 'info', 0);
+        let imported = 0;
+        const errors = [];
+        try {
+          for (const file of selected) {
+            if (!/\.(?:js|txt)$/i.test(file.name)) {
+              errors.push(`${file.name}：请选择 .js 或 .txt 文件`);
+              continue;
+            }
+            try {
+              const content = await file.text();
+              if (!content.trim()) throw new Error('文件为空');
+              await this.importScript(content, file.name);
+              imported++;
+            } catch (error) {
+              console.error('[雪花] 脚本导入失败', error);
+              errors.push(`${file.name}：${error.message || '读取或保存失败'}`);
+            }
           }
-          
-          const reader = new FileReader();
-          reader.onload = (e) => {
-            console.log('文件读取完成:', file.name, '大小:', e.target.result.length, '字符');
-            const result = this.importScript(e.target.result, file.name);
-            
-            console.log('[handleFileSelect] importScript 返回结果:', result);
-            
-            // 只要脚本对象创建成功就算导入成功（即使保存失败）
-            if (result && result.script) {
-              importedCount++;
-              console.log('脚本导入成功:', file.name, result.saveSuccess ? '(已保存)' : '(未保存，刷新后丢失)');
-            } else {
-              failedCount++;
-              console.error('导入脚本失败:', file.name, result ? result.error : '返回结果为空');
-            }
-            
-            if (importedCount + failedCount === totalFiles) {
-              let message = `批量导入完成！`;
-              message += `\n成功导入: ${importedCount} 个脚本`;
-              if (pcScriptTools && importedCount) message += '\n新导入的脚本已停用。';
-              if (failedCount > 0) {
-                message += `\n导入失败: ${failedCount} 个脚本`;
-              }
-              
-              let type = 'info';
-              if (failedCount === 0) {
-                type = 'success';
-              } else if (importedCount === 0) {
-                type = 'error';
-              }
-              
-              this.showMessage(message, type);
-            }
-          };
-          reader.onerror = (error) => {
-            console.error('文件读取失败:', file.name, error);
-            failedCount++;
-            
-            if (importedCount + failedCount === totalFiles) {
-              let message = `批量导入完成！`;
-              message += `\n成功导入: ${importedCount} 个脚本`;
-              if (failedCount > 0) {
-                message += `\n导入失败: ${failedCount} 个脚本`;
-              }
-              
-              let type = 'info';
-              if (failedCount === 0) {
-                type = 'success';
-              } else if (importedCount === 0) {
-                type = 'error';
-              }
-              
-              this.showMessage(message, type);
-            }
-          };
-          reader.readAsText(file);
+        } finally {
+          importButton.disabled = false;
+          this.renderScriptList();
         }
+        const status = imported && pcScriptTools ? '，新脚本已停用' : '';
+        this.showMessage(
+          [`已保存 ${imported}/${selected.length} 个脚本${status}`, ...errors].join('\n'),
+          errors.length ? 'error' : 'success',
+          errors.length ? 0 : 6000,
+        );
       }
-      
-      parseScriptMetadata(scriptContent) {
+
+      parseScriptMetadata(scriptContent, fileName) {
         const metadata = {
-          name: '未命名脚本',
+          name: fileName.replace(/\.(?:user\.js|js|txt)$/i, ''),
           namespace: '',
           version: '1.0',
           description: '',
@@ -3084,10 +2822,11 @@
           updateURL: ''
         };
         
-        const metaRegex = /^\s*\/\/\s*@(\w+)\s+([^\n]*)$/gm;
+        const header = scriptContent.match(/^\s*\/\/\s*==UserScript==[^\r\n]*([\s\S]*?)^\s*\/\/\s*==\/UserScript==/m)?.[1] || '';
+        const metaRegex = /^[ \t]*\/\/[ \t]*@([\w-]+)[ \t]+([^\r\n]*)$/gm;
         let match;
         
-        while ((match = metaRegex.exec(scriptContent)) !== null) {
+        while ((match = metaRegex.exec(header)) !== null) {
           const key = match[1].toLowerCase();
           const value = match[2].trim();
           
@@ -3101,191 +2840,63 @@
             metadata.downloadURL = value;
           } else if (key === 'update-url') {
             metadata.updateURL = value;
-          } else {
+          } else if (Object.hasOwn(metadata, key)) {
             metadata[key] = value;
-          }
-        }
-        
-        if (metadata.name === '未命名脚本') {
-          const functionNameRegex = /function\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(/;
-          const nameMatch = scriptContent.match(functionNameRegex);
-          if (nameMatch) {
-            metadata.name = nameMatch[1];
-          } else {
-            const fileNameMatch = scriptContent.match(/\/([^\/]+)\.js/);
-            if (fileNameMatch) {
-              metadata.name = fileNameMatch[1];
-            }
           }
         }
         
         return metadata;
       }
-      
-      extractScriptCode(scriptContent) {
-        const endMarkers = [
-          '==/UserScript==',
-          '==/UserJS==',
-          '// @end',
-          '// ==/Script==',
-          '/* ==/UserScript== */'
-        ];
-        
-        for (const marker of endMarkers) {
-          const regex = new RegExp('\\s*' + marker.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '\\s*', 'i');
-          const match = scriptContent.match(regex);
-          if (match) {
-            const endOfMetadata = match.index + match[0].length;
-            return scriptContent.substring(endOfMetadata).trim();
-          }
-        }
-        
-        const metadataStart = scriptContent.indexOf('// ==UserScript==');
-        if (metadataStart !== -1) {
-          let currentPos = metadataStart;
-          let inMetadata = true;
-          
-          while (currentPos < scriptContent.length && inMetadata) {
-            const nextLineStart = scriptContent.indexOf('\n', currentPos);
-            if (nextLineStart === -1) break;
-            
-            const nextLine = scriptContent.substring(currentPos, nextLineStart).trim();
-            currentPos = nextLineStart + 1;
-            
-            if (!nextLine.startsWith('//')) {
-              inMetadata = false;
-            }
-          }
-          
-          return scriptContent.substring(currentPos).trim();
-        }
-        
-        const functionStart = scriptContent.indexOf('function(');
-        const arrowFunctionStart = scriptContent.indexOf('=>');
-        const varStart = scriptContent.indexOf('var ');
-        const letStart = scriptContent.indexOf('let ');
-        const constStart = scriptContent.indexOf('const ');
-        const consoleLogStart = scriptContent.indexOf('console.log');
-        
-        const codeStarts = [functionStart, arrowFunctionStart, varStart, letStart, constStart, consoleLogStart]
-          .filter(pos => pos !== -1)
-          .sort((a, b) => a - b);
-        
-        if (codeStarts.length > 0) {
-          return scriptContent.substring(codeStarts[0]).trim();
-        }
-        
-        return scriptContent;
+
+      async importScript(content, fileName) {
+        const metadata = this.parseScriptMetadata(content, fileName);
+        const script = {
+          id: Date.now() + Math.random().toString(36).slice(2, 11),
+          name: metadata.name,
+          description: metadata.description,
+          version: metadata.version,
+          author: metadata.author,
+          fileName,
+          code: content,
+          enabled: !pcScriptTools,
+          metadata,
+          createdAt: new Date().toISOString(),
+          iconHidden: false,
+          codeSize: new Blob([content]).size,
+        };
+        await this.storage.save(script);
+        this.scripts.push(script);
+        this.startEnabledScript(script);
       }
-      
-      importScript(scriptContent, fileName) {
-        let script = null;
-        let saveSuccess = false;
-        
-        try {
-          // 检测脚本大小
-          const contentSize = new Blob([scriptContent]).size;
-          const contentSizeMB = contentSize / (1024 * 1024);
-          
-          console.log(`[导入脚本] 文件: ${fileName}, 大小: ${contentSizeMB.toFixed(2)}MB`);
-          
-          // 警告大文件
-          if (contentSizeMB > 2) {
-            console.warn(`[导入脚本] 大文件警告: ${fileName} (${contentSizeMB.toFixed(2)}MB)`);
-          }
-          
-          const metadata = this.parseScriptMetadata(scriptContent);
-          const code = this.extractScriptCode(scriptContent);
-          
-          script = {
-            id: Date.now() + Math.random().toString(36).substr(2, 9),
-            name: metadata.name || fileName.replace(/\.js$/i, ''),
-            description: metadata.description,
-            version: metadata.version,
-            author: metadata.author,
-            fileName: fileName,
-            code: code,
-            enabled: !pcScriptTools,
-            metadata: metadata,
-            createdAt: new Date().toISOString(),
-            iconHidden: false, // 默认不隐藏图标
-            codeSize: contentSize // 记录代码大小
-          };
-          
-          // 添加到内存
-          this.scripts.push(script);
-          console.log(`[importScript] 脚本已添加到内存: ${script.name}`);
-          
-        } catch (e) {
-          console.error('[importScript] 创建脚本对象失败:', e);
-          return { script: null, saveSuccess: false, error: e.message };
-        }
-        
-        if (script.enabled) {
-          try {
-            this.runScript(script);
-            this.activeScripts.add(script.id);
-            console.log(`[importScript] 脚本已运行: ${script.name}`);
-          } catch (runError) {
-            console.error('[importScript] 运行脚本时出错:', runError);
-          }
-        }
-        
-        // 保存到存储（用try-catch包裹）
-        try {
-          saveSuccess = this.saveScripts();
-          console.log(`[importScript] 保存结果: ${saveSuccess}`);
-        } catch (saveError) {
-          console.error('[importScript] 保存脚本时出错:', saveError);
-        }
-        
-        // 渲染列表（用try-catch包裹）
-        try {
-          this.renderScriptList();
-        } catch (renderError) {
-          console.error('[importScript] 渲染列表时出错:', renderError);
-        }
-        
-        if (saveSuccess) {
-          console.log(`[importScript] 脚本导入并保存成功: ${script.name}`);
-        } else {
-          console.warn(`[importScript] 脚本已加载但保存失败: ${script.name}`);
-        }
-        
-        // 返回结果，script 一定不为 null（除非创建失败）
-        return { script, saveSuccess };
-      }
-      
-      deleteScript(scriptId) {
-        const script = this.scripts.find(s => s.id === scriptId);
-        
-        if (script) {
-          console.log(`[删除脚本] 开始删除脚本: ${script.name}`);
-          
-          // 先停止脚本（清理所有DOM元素和资源）
-          this.stopScript(script);
-          this.activeScripts.delete(scriptId);
-          
-          // 清理分块存储的代码（如果有）
-          try {
-            localStorage.removeItem(`userScript_code_${scriptId}`);
-          } catch (e) {
-            console.warn('[删除脚本] 清理分块存储失败:', e);
-          }
-          
-          console.log(`[删除脚本] 脚本已完全删除: ${script.name}`);
-        }
-        
-        this.scripts = this.scripts.filter(s => s.id !== scriptId);
-        this.saveScripts();
-        
-        // 删除后强制刷新页面，确保UI完全清理
+
+      async deleteScript(scriptId) {
+        const script = this.scripts.find(entry => entry.id === scriptId);
+        if (!script || !await this.saveChange(() => this.storage.remove(scriptId))) return;
+        this.stopScript(script);
+        this.activeScripts.delete(scriptId);
+        this.startErrors.delete(scriptId);
+        this.scripts = this.scripts.filter(entry => entry.id !== scriptId);
         location.reload();
       }
-      
+
+      async saveChange(change) {
+        try {
+          await change();
+          return true;
+        } catch (error) {
+          console.error('[雪花] 无法保存脚本变更', error);
+          this.showMessage('脚本变更未保存，请刷新后重试。', 'error', 0);
+          return false;
+        }
+      }
+
       toggleScript(scriptId) {
         const script = this.scripts.find(s => s.id === scriptId);
         if (!script) return;
+        if (script._codeLost) {
+          this.showMessage('旧版未保存这份脚本的代码，请重新导入原文件。', 'error', 0);
+          return;
+        }
 
         if (!script.enabled && pcScriptTools) {
           this.showConfirm(`启用「${script.name}」？脚本可以访问此站点的数据，请只启用你信任的文件。`, () => {
@@ -3296,20 +2907,18 @@
         this.setScriptEnabled(script, !script.enabled);
       }
 
-      setScriptEnabled(script, enabled) {
-        if (script.enabled === enabled) return;
+      async setScriptEnabled(script, enabled) {
+        if (script.enabled === enabled ||
+            !await this.saveChange(() => this.storage.save({ ...script, enabled }))) return;
         const scriptId = script.id;
         script.enabled = enabled;
+        this.startErrors.delete(scriptId);
         
         if (script.enabled) {
+          this.startEnabledScript(script);
           if (this.activeScripts.has(scriptId)) {
-            this.stopScript(script);
+            this.showMessage(`脚本「${script.name}」代码已加载`, 'success');
           }
-          
-          this.runScript(script);
-          this.activeScripts.add(scriptId);
-          this.showMessage(`脚本 "${script.name}" 已启用`, 'success');
-          console.log('脚本已启用并立即刷新:', script.name);
         } else {
           this.showMessage(`正在停止脚本 "${script.name}"...`, 'info');
           this.stopScript(script);
@@ -3318,16 +2927,27 @@
           console.log('脚本已停用:', script.name);
         }
         
-        this.saveScripts();
         this.renderScriptList();
+      }
+
+      waitsForGame() {
+        return pcScriptTools && document.documentElement.hasAttribute('data-single-game') &&
+          document.documentElement.dataset.gameStartupState !== 'ready';
+      }
+
+      startEnabledScript(script) {
+        if (!script.enabled || script._codeLost || this.waitsForGame() ||
+            this.activeScripts.has(script.id) || this.startErrors.has(script.id)) return;
+        if (this.runScript(script)) this.activeScripts.add(script.id);
       }
       
       runScript(script) {
+        let stopTracking;
         try {
           console.log('准备运行脚本:', script.name, 'ID:', script.id);
           
           // 【新方案】启动实时DOM监听，标记脚本创建的元素
-          const stopTracking = this.startScriptElementTracking(script.id, script.name);
+          stopTracking = this.startScriptElementTracking(script.id, script.name);
           
           // 设置当前执行的脚本ID（让GM_addStyle/GM_addElement可以自动标记）
           window.__CURRENT_SCRIPT_ID__ = script.id;
@@ -3337,9 +2957,6 @@
           scriptElement.setAttribute('data-script-id', script.id);
           scriptElement.setAttribute('data-script-name', script.name);
           
-          const codePreview = script.code.length > 200 ? script.code.substring(0, 200) + '...' : script.code;
-          console.log('执行脚本代码片段:', codePreview);
-          
           // 将脚本代码包装，在执行后清除当前脚本ID
           const wrappedCode = `
             (function() {
@@ -3348,7 +2965,7 @@
               } finally {
                 // 延迟清除，让异步代码也有机会使用
                 setTimeout(function() {
-                  if (window.__CURRENT_SCRIPT_ID__ === '${script.id}') {
+                  if (window.__CURRENT_SCRIPT_ID__ === ${JSON.stringify(script.id)}) {
                     window.__CURRENT_SCRIPT_ID__ = null;
                   }
                 }, 2000);
@@ -3358,12 +2975,19 @@
           
           scriptElement.textContent = wrappedCode;
           
-          scriptElement.onerror = (error) => {
-            console.error('脚本执行错误:', error);
-            this.showMessage(`脚本 "${script.name}" 执行时发生错误`, 'error');
-          };
-          
-          document.head.appendChild(scriptElement);
+          // 经典内联脚本的语法与同步运行错误会上报给 window。
+          let failure;
+          const onError = event => { failure = event.error || new Error(event.message || '脚本加载失败'); };
+          window.addEventListener('error', onError);
+          try {
+            document.head.appendChild(scriptElement);
+          } finally {
+            window.removeEventListener('error', onError);
+          }
+          if (failure) {
+            scriptElement.remove();
+            throw failure;
+          }
           
           // 等待脚本创建元素，然后停止跟踪并应用隐藏
           // 延长到 3 秒，因为很多脚本会在异步代码中创建元素
@@ -3379,12 +3003,15 @@
           }, 3000); // 给脚本更多时间创建元素
           
           console.log('脚本已成功添加到页面并开始执行:', script.name);
+          return true;
         } catch (error) {
+          stopTracking?.();
           console.error('运行脚本时出错:', error);
-          console.error('错误详情:', error.stack);
-          this.showMessage(`运行脚本 "${script.name}" 时出错: ${error.message}`, 'error');
-          // 确保清除当前脚本ID
+          const detail = String(error?.message || error).slice(0, 240);
+          this.startErrors.set(script.id, detail);
+          this.showMessage(`脚本「${script.name}」启动失败：${detail}`, 'error', 0);
           window.__CURRENT_SCRIPT_ID__ = null;
+          return false;
         }
       }
       
@@ -3488,6 +3115,14 @@
         }
         
         this.scripts.forEach(script => {
+          const startupError = this.startErrors.get(script.id);
+          const gameFailed = this.waitsForGame() && document.documentElement.dataset.gameStartupState === 'failed';
+          let status = '已停止';
+          if (script.enabled && !script._codeLost) {
+            if (startupError || gameFailed) status = '启动失败';
+            else if (this.activeScripts.has(script.id)) status = '已启动';
+            else status = '等待游戏加载';
+          }
           const scriptItem = document.createElement('div');
           scriptItem.className = 'script-item';
           
@@ -3500,7 +3135,7 @@
                     ${script.iconHidden ? '显现' : '隐藏'}
                   </button>
                   <button class="script-toggle ${script.enabled ? '' : 'off'}">
-                    ${script.enabled ? '运行中' : '已停止'}
+                    ${status}
                   </button>
                   <button class="script-delete">删除</button>
                 </div>
@@ -3509,7 +3144,16 @@
             </div>
           `;
           scriptItem.querySelector('.script-name').textContent = script.name;
-          scriptItem.querySelector('.script-description').textContent = script.description || '无描述';
+          scriptItem.querySelector('.script-description').textContent = script._codeLost
+            ? '旧版未保存代码，请重新导入原文件。'
+            : startupError || (gameFailed && script.enabled ? '游戏资源加载失败' : script.description || '无描述');
+          if (lsPagesRelay && script.enabled && /^xyzw-ls(?:[.\s-]|$)/i.test(script.name)) {
+            const verification = document.createElement('div');
+            verification.className = 'script-description';
+            verification.setAttribute('data-ls-verification', '');
+            verification.textContent = lsVerificationStatus;
+            scriptItem.querySelector('.script-info').appendChild(verification);
+          }
           scriptItem.querySelectorAll('button').forEach(button => { button.dataset.id = script.id; });
           
           scriptItem.querySelector('.script-icon-toggle').addEventListener('click', (e) => {
@@ -3559,7 +3203,6 @@
           batchSection.className = 'batch-toggle-section';
           
           const allHidden = this.scripts.every(s => s.iconHidden);
-          const someHidden = this.scripts.some(s => s.iconHidden);
           
           batchSection.innerHTML = `
             <button id="batch-hide-btn" class="batch-toggle-btn">
@@ -3570,140 +3213,28 @@
           scriptList.appendChild(batchSection);
           
           const batchBtn = batchSection.querySelector('#batch-hide-btn');
-          batchBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const shouldHide = !allHidden;
-            this.scripts.forEach(script => {
-              if (script.iconHidden !== shouldHide) {
-                this.toggleScriptIcon(script.id, true);
-              }
-            });
-            this.renderScriptList();
-            this.showMessage(shouldHide ? '已隐藏所有脚本图标' : '已显示所有脚本图标', 'success');
-          });
-          
-          // 手机端触摸事件支持
-          batchBtn.addEventListener('touchend', (e) => {
+          const toggleAllIcons = async (e) => {
             e.preventDefault();
             e.stopPropagation();
             const shouldHide = !allHidden;
-            this.scripts.forEach(script => {
-              if (script.iconHidden !== shouldHide) {
-                this.toggleScriptIcon(script.id, true);
-              }
-            });
+            batchBtn.disabled = true;
+            const changed = await Promise.all(this.scripts
+              .filter(script => script.iconHidden !== shouldHide)
+              .map(script => this.toggleScriptIcon(script.id, true)));
             this.renderScriptList();
-            this.showMessage(shouldHide ? '已隐藏所有脚本图标' : '已显示所有脚本图标', 'success');
-          });
-        }
-      }
-      
-      // 保存脚本（使用 localStorage 分块存储）
-      saveScripts() {
-        try {
-          // 先尝试直接存储
-          const data = JSON.stringify(this.scripts);
-          const sizeInMB = new Blob([data]).size / (1024 * 1024);
-          console.log(`[saveScripts] 准备保存 ${this.scripts.length} 个脚本, 数据大小: ${sizeInMB.toFixed(2)}MB`);
-          
-          // 如果数据较小，直接存储
-          if (sizeInMB < 4) {
-            try {
-              localStorage.setItem('userScripts', data);
-              // 清理旧的分块数据
-              this.cleanupChunkedData();
-              localStorage.removeItem('userScripts_chunked');
-              console.log(`[saveScripts] 直接存储成功 (${sizeInMB.toFixed(2)}MB)`);
-              return true;
-            } catch (e) {
-              // 直接存储失败，尝试分块存储
-              console.warn('[saveScripts] 直接存储失败，尝试分块存储:', e.message);
-              return this.saveScriptsChunked();
+            if (changed.every(Boolean)) {
+              this.showMessage(shouldHide ? '已隐藏所有脚本图标' : '已显示所有脚本图标', 'success');
             }
-          }
-          
-          // 数据较大，使用分块存储
-          console.log(`[saveScripts] 数据较大 (${sizeInMB.toFixed(2)}MB)，使用分块存储`);
-          return this.saveScriptsChunked();
-        } catch (e) {
-          // 捕获 QuotaExceededError
-          if (e.name === 'QuotaExceededError' || e.code === 22 || e.code === 1014) {
-            console.warn('[saveScripts] localStorage 空间不足，尝试分块存储');
-            return this.saveScriptsChunked();
-          }
-          console.error('[saveScripts] 保存失败:', e);
-          return false;
-        }
-      }
-      
-      // 清理旧的分块数据
-      cleanupChunkedData() {
-        try {
-          const keysToRemove = [];
-          for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i);
-            if (key && key.startsWith('userScript_code_')) {
-              keysToRemove.push(key);
-            }
-          }
-          keysToRemove.forEach(key => {
-            localStorage.removeItem(key);
-            console.log(`[saveScripts] 清理分块数据: ${key}`);
-          });
-        } catch (e) {
-          console.warn('[saveScripts] 清理分块数据失败:', e);
-        }
-      }
-      
-      // 分块存储大脚本
-      saveScriptsChunked() {
-        try {
-          console.log('[saveScripts] 开始分块存储...');
-          
-          // 清理旧的分块数据
-          this.cleanupChunkedData();
-          
-          // 分离大脚本代码（超过50KB的单独存储）
-          const scriptsWithoutLargeCode = this.scripts.map(script => {
-            const codeSize = new Blob([script.code || '']).size;
-            
-            if (codeSize > 50 * 1024) {
-              // 大脚本代码单独存储
-              const codeKey = `userScript_code_${script.id}`;
-              try {
-                localStorage.setItem(codeKey, script.code);
-                console.log(`[saveScripts] 大脚本 "${script.name}" 代码已分离存储 (${(codeSize/1024).toFixed(1)}KB), key: ${codeKey}`);
-                return { ...script, code: `__CHUNKED__${script.id}`, _codeSize: codeSize };
-              } catch (e) {
-                console.error(`[saveScripts] 无法存储大脚本 "${script.name}":`, e);
-                // 返回不含代码的版本，至少保存元数据
-                return { ...script, code: '// 代码太大，无法保存', _codeSize: codeSize, _codeLost: true };
-              }
-            }
-            
-            return script;
-          });
-          
-          const mainData = JSON.stringify(scriptsWithoutLargeCode);
-          console.log(`[saveScripts] 主数据大小: ${(new Blob([mainData]).size / 1024).toFixed(1)}KB`);
-          
-          localStorage.setItem('userScripts', mainData);
-          localStorage.setItem('userScripts_chunked', 'true');
-          console.log('[saveScripts] 分块存储完成');
-          return true;
-        } catch (e) {
-          console.error('[saveScripts] 分块存储失败:', e);
-          return false;
+          };
+          batchBtn.addEventListener('click', toggleAllIcons);
+          batchBtn.addEventListener('touchend', toggleAllIcons);
         }
       }
       
       loadActiveScripts() {
-        const activeScripts = this.scripts.filter(script => script.enabled);
+        const activeScripts = this.scripts.filter(script => script.enabled && !script._codeLost);
         
-        activeScripts.forEach(script => {
-          this.runScript(script);
-          this.activeScripts.add(script.id);
-        });
+        activeScripts.forEach(script => this.startEnabledScript(script));
         
         // 【关键修复】延迟应用隐藏状态（等待所有脚本创建元素并标记完成）
         setTimeout(() => {
@@ -3719,11 +3250,13 @@
       }
       
       // 单个脚本图标切换
-      toggleScriptIcon(scriptId, skipMessage = false) {
+      async toggleScriptIcon(scriptId, skipMessage = false) {
         const script = this.scripts.find(s => s.id === scriptId);
         if (!script) return;
         
-        script.iconHidden = !script.iconHidden;
+        const iconHidden = !script.iconHidden;
+        if (!await this.saveChange(() => this.storage.save({ ...script, iconHidden }))) return false;
+        script.iconHidden = iconHidden;
         
         if (script.iconHidden) {
           this.hideScriptIcon(scriptId);
@@ -3743,8 +3276,8 @@
           }
         }
         
-        this.saveScripts();
-        this.renderScriptList();
+        if (!skipMessage) this.renderScriptList();
+        return true;
       }
       
       // 【实时跟踪】监听脚本运行期间创建的所有DOM元素

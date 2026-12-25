@@ -1,3 +1,5 @@
+import { readCloudShopSettings } from '../../src/utils/batch/cloudShopSettings.js';
+
 /**
  * 后端依赖适配层 - 提供与前端 createTaskDeps() 等价的 deps 对象
  * 让前端任务模块可以几乎原样在后端运行
@@ -69,6 +71,7 @@ export function createServerDeps(gameManager, db, userId, options = {}) {
     smartDepartureTicketThreshold: 0,
     smartDepartureMatchAll: false,
     ...savedBatchSettings,
+    ...readCloudShopSettings(savedBatchSettings),
   };
 
   // delayConfig — 任务模块里直接用 delayConfig.action 等

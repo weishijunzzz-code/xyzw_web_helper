@@ -48,6 +48,14 @@
           checkStartup();
         }
 
+        // 带缓存击穿参数的重载：改变 URL 绕过旧 HTML 缓存条目（部分移动浏览器 reload 仍返回旧缓存）
+        function retryAppStartup() {
+          const url = new URL(location.href);
+          url.searchParams.set('_r', String(Date.now()));
+          location.replace(url.toString());
+        }
+        window.retryAppStartup = retryAppStartup;
+
         window.addEventListener('error', (event) => {
           const target = event.target;
           if (target.type === 'module' || target.rel === 'modulepreload') {
@@ -220,7 +228,7 @@
       <div id="app-startup" class="loading" role="status">
         <div class="loading-spinner" aria-hidden="true"></div>
         <span>正在加载应用...</span>
-        <button id="app-startup-retry" type="button" onclick="window.location.reload()" hidden>重新加载</button>
+        <button id="app-startup-retry" type="button" onclick="window.retryAppStartup()" hidden>重新加载</button>
       </div>
     </div>
 

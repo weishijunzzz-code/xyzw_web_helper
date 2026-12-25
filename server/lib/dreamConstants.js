@@ -48,8 +48,8 @@ export const goldItemsConfig = {
 };
 
 // 检查梦境开放时间（周三/周四/周日/周一）
-export function isDungeonOpen() {
-  const now = new Date();
-  const day = now.getDay();
-  return day === 0 || day === 1 || day === 3 || day === 4;
+const weekdayInGame = new Intl.DateTimeFormat("en-US", { weekday: "short", timeZone: "Asia/Shanghai" });
+
+export function isDungeonOpen(now = new Date()) {
+  return ["Sun", "Mon", "Wed", "Thu"].includes(weekdayInGame.format(now));
 }

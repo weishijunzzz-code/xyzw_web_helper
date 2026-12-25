@@ -47,9 +47,17 @@
             {{ pushConnected ? "实时推送已连接" : "推送未连接" }}
           </span>
           <NButton size="small" @click="showCloudLogs = true">执行日志</NButton>
+          <NButton size="small" @click="openCloudShopSettings">
+            <template #icon><NIcon :component="SettingsOutline" /></template>
+            设置
+          </NButton>
           <NButton size="small" quaternary :disabled="bulkBusy" @click="logout">退出登录</NButton>
         </div>
       </div>
+      <CloudShopSettings v-model:show="showCloudShopSettings" @saved="shopSettingsSaved = true" />
+      <NAlert v-if="shopSettingsSaved" type="success" class="cloud-notice" closable @close="shopSettingsSaved = false">
+        云端购买设置已保存，下次执行生效。
+      </NAlert>
 
       <div class="cloud-summary" aria-label="云端统计">
         <span>云端账号 <strong>{{ cloudTokens.length }}</strong></span>
@@ -421,7 +429,7 @@
 </template>
 
 <script setup>
-import { Search } from "@vicons/ionicons5";
+import { Search, SettingsOutline } from "@vicons/ionicons5";
 import {
   NAlert,
   NButton,
@@ -443,7 +451,7 @@ import {
   NSwitch,
   NTag,
 } from "naive-ui";
-import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import {
   scheduledTasksApi,
   ServerPushClient,
@@ -451,6 +459,7 @@ import {
   statusApi,
   tokenApi,
 } from "@/api/serverApi";
+import CloudShopSettings from "@/components/CloudShopSettings.vue";
 import { useMobile } from "@/composables/useMobile";
 import useIndexedDB from "@/hooks/useIndexedDB";
 import { useCloudAuth } from "@/stores/cloudAuth";
@@ -464,6 +473,18 @@ const { isMobile } = useMobile();
 const { getArrayBuffer } = useIndexedDB();
 const tokenStore = useTokenStore();
 const { user, isLoggedIn, login, register, logout } = useCloudAuth();
+const showCloudShopSettings = ref(false);
+const shopSettingsSaved = ref(false);
+function openCloudShopSettings() {
+  shopSettingsSaved.value = false;
+  showCloudShopSettings.value = true;
+}
+watch(isLoggedIn, loggedIn => {
+  if (!loggedIn) {
+    showCloudShopSettings.value = false;
+    shopSettingsSaved.value = false;
+  }
+});
 
 /* ---------- 登录/注册 ---------- */
 const authMode = ref("login");
@@ -742,7 +763,7 @@ const TASK_LABELS = {
   batchTopUpArena: "补竞技场票",
   legion_storebuygoods: "军团商店购物",
   legionStoreBuySkinCoins: "军团商店换肤币",
-  store_purchase: "商店购买",
+  store_purchase: "一键黑市采购",
   collection_claimfreereward: "珍宝阁免费奖励",
   weeklyFreeGift: "每周免费礼包",
   mondayFreeGift: "周一免费礼包",
@@ -754,7 +775,7 @@ const TASK_LABELS = {
   claim_weird_tower_all: "怪塔全部奖励",
   activity_claimrolluppack: "领取周一免费礼包",
   activityShopBuy: "江湖黑市购买",
-  executeWarguessStoreBuy: "助威商店购买（需配置 warguessGoodsIds）",
+  executeWarguessStoreBuy: "助威商店购买",
   batchLegacyClaim: "遗产领取",
   batchLegacyGiftSendEnhanced: "遗产送礼",
   batchLegacyBeginHangup: "功法挂机修炼",

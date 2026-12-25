@@ -120,6 +120,9 @@ export const pushLevelApi = {
 };
 
 export const settingsApi = {
+  getCloudShopLists: () => api.get("/settings/cloud-batch").then((r) => r.data.value),
+  saveCloudShopLists: (value) =>
+    api.put("/settings/cloud-batch", { value }).then((r) => r.data.value),
   get: (key) =>
     api.get(`/settings/${encodeURIComponent(key)}`).then((r) => r.data?.value ?? null),
   put: (key, value) =>

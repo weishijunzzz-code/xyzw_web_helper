@@ -149,6 +149,11 @@ server/config.json
 server/data/
 server/logs/
 .env.docker
+
+# Wrangler 本地状态与 Playwright 测试产物
+.wrangler/
+test-results/
+playwright-report/
 /desktop/.work/
 /desktop/.build.lock
 /desktop/proxies.cjs

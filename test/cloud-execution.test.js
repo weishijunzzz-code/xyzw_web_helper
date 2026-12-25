@@ -4,7 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { campCalendar } from '../server/lib/batch/campChallengeRunner.js';
 import { DAILY_REWARD_CHECK, DAILY_REWARD_VERSION, reconcileDailyRewards } from '../server/lib/dailyRewards.js';
 import { DailyTaskRunner } from '../server/lib/dailyTaskRunner.js';
-import { getRun, prepareRetry } from '../server/lib/executionHistory.js';
+import { createRun, getRun, prepareRetry } from '../server/lib/executionHistory.js';
 import { aggregateStatus, persistedResult } from '../server/lib/executionResults.js';
 import { createServerDeps } from '../server/lib/serverDeps.js';
 import { executeScheduledTask, executeSelectedTasks } from '../server/lib/taskExecutor.js';
@@ -13,6 +13,83 @@ import { executeTaskAndPersist, scheduledTaskRoutes, scheduleInfo } from '../ser
 function fixture(ids = ['a', 'b']) {
   return { tokens: { value: ids.map(id => ({ id, name: `账号${id}` })) }, tokenStatus: { value: {} }, shouldStop: { value: false }, logs: [], addLog() {}, tokenStore: { async sendMessageWithPromise() {} } };
 }
+
+test('queued cloud shops buy only saved items and confirm the ordinary black market list', async ({ mock }) => {
+  mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-16T16:05:00Z') });
+  const kv = new Map([['batchSettings', {
+    dreamPurchaseList: ['1-5'],
+    activityShopPurchaseList: [0],
+    warguessStorePurchaseList: [8],
+    blackMarketPurchaseList: [{ itemId: 1012, discount: 7 }],
+  }]]);
+  const db = { getAllTokens: () => [{ id: 'a', name: 'A' }],
+    getKV: key => kv.get(key), setKV: (key, value) => kv.set(key, structuredClone(value)) };
+  const task = { id: 'shopping', name: '购物测试', tokenIds: ['a'], settings: { executionMode: 'account',
+    selectedTasks: ['batchBuyDreamItems', 'activityShopBuy', 'executeWarguessStoreBuy', 'store_purchase'],
+    blackMarketGoodsIndices: [3], warguessGoodsIds: [9] } };
+  const run = createRun(db, 'owner', task);
+  kv.set('batchSettings', { dreamPurchaseList: [], activityShopPurchaseList: [8] });
+  const shopCalls = [];
+  let purchaseItemList = [];
+  const game = {
+    getWebSocketStatus: () => 'connected',
+    disconnect() {},
+    async sendMessageWithPromise(_id, cmd, params) {
+      if (cmd === 'role_getroleinfo') return { role: { levelId: 4800, dungeon: { merchant: { 1: [3, 5, 6] } } } };
+      if (cmd === 'activity_get') return { activity: { myStoreInfo: {} } };
+      if (cmd.includes('tower_getinfo') || cmd === 'presetteam_getinfo') return {};
+      shopCalls.push([cmd, params]);
+      if (cmd === 'store_getpurchase') return { purchaseCnt: 2, purchaseItemList };
+      if (cmd === 'store_setpurchase') purchaseItemList = params.purchaseItemList;
+      return { reward: {} };
+    },
+  };
+  let now = 0;
+  const session = { now: () => now, wait: async ms => { now += ms; } };
+  const result = await executeScheduledTask(run.snapshot, 'owner', db, game, { accountSessionOptions: session });
+  assert.deepEqual(result.results.map(item => item.status), ['ok', 'ok', 'ok', 'ok']);
+  assert.deepEqual(shopCalls, [
+    ['dungeon_buymerchant', { id: 1, index: 5, pos: 1 }],
+    ['activity_buystoregoods', { activityId: 9, goodsIndex: 0, buyNum: 1 }],
+    ['legion_storebuygoods', { id: 8 }],
+    ['store_getpurchase', {}],
+    ['store_setpurchase', { purchaseCnt: 2, purchaseItemList: [{ itemId: 1012, discount: 7 }] }],
+    ['store_getpurchase', {}],
+    ['store_purchase', {}],
+  ]);
+
+  shopCalls.length = 0;
+  const empty = { ...run.snapshot, batchSettings: Object.fromEntries(
+    Object.keys(run.snapshot.batchSettings).map(key => [key, []]),
+  ) };
+  const skipped = await executeScheduledTask(empty, 'owner', db, game, { accountSessionOptions: session });
+  assert.equal(skipped.status, 'skip');
+  assert(skipped.results.every(item => item.accounts.details[0].reason.includes('云端')));
+  assert.deepEqual(shopCalls, []);
+
+  shopCalls.length = 0;
+  purchaseItemList = [];
+  const send = game.sendMessageWithPromise;
+  game.sendMessageWithPromise = async (id, cmd, params) => {
+    const result = await send(id, cmd, params);
+    if (cmd === 'store_setpurchase') purchaseItemList = [];
+    if (cmd === 'dungeon_buymerchant') return { error: '游戏拒绝购买' };
+    return result;
+  };
+  const failed = await executeScheduledTask(run.snapshot, 'owner', db, game, { accountSessionOptions: session });
+  assert.deepEqual(failed.results.map(item => item.status), ['error', 'ok', 'ok', 'error']);
+  assert.match(failed.results[0].accounts.details[0].reason, /游戏拒绝购买/);
+  assert.match(failed.results[3].accounts.details[0].reason, /写回后校验失败/);
+  assert.equal(shopCalls.some(([cmd]) => cmd === 'store_purchase'), false);
+
+  shopCalls.length = 0;
+  mock.timers.setTime(new Date('2026-12-17T16:05:00Z').getTime());
+  const closed = await executeScheduledTask({
+    ...run.snapshot, settings: { selectedTasks: ['batchBuyDreamItems'] },
+  }, 'owner', db, game, { accountSessionOptions: session });
+  assert.match(closed.results[0].accounts.details[0].reason, /北京时间/);
+  assert.deepEqual(shopCalls, []);
+});
 const rewardConfig = {
   tasks: [{ id: 1, completeCondition: 2, completeValue: 1 }, { id: 2, completeCondition: 3, completeValue: 1 }],
   dailyRewards: [{ id: 5, limit: 5 }, { id: 6, limit: 40 }],

@@ -71,7 +71,12 @@ test("a missing entry script can be retried in place and preserves account data"
   interrupt = false;
   await startup.getByRole("button", { name: "重新加载" }).click();
 
-  await expect(page).toHaveURL(savedUrl);
+  // 重试按钮带 cache-busting 参数 _r，允许其出现在 URL 中
+  const expected = new URL(savedUrl);
+  const expectedPattern = new RegExp(
+    `^${expected.origin.replace(/\./g, "\\.")}${expected.pathname}${expected.search.replace(/[.?]/g, "\\$&")}(&_r=\\d+)?${expected.hash}$`,
+  );
+  await expect(page).toHaveURL(expectedPattern);
   await expect(page.locator(".mobile-layout")).toBeVisible();
   await expect(page.getByText("保留的账号", { exact: true }).first()).toBeVisible();
 });

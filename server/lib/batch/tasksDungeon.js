@@ -1,4 +1,6 @@
-import { isDungeonOpen, merchantConfig, goldItemsConfig } from "../dreamConstants.js";
+import { runAccountBatch } from "../../../src/utils/batch/runAccountBatch.js";
+import { isDungeonOpen, merchantConfig } from "../dreamConstants.js";
+import { runShopPurchases } from "./shopPurchases.js";
 
 /**
  * 梦境类任务
@@ -107,152 +109,40 @@ export function createTasksDungeon(deps) {
   /**
    * 一键购买梦境商品
    */
-  const batchBuyDreamItems = async () => {
-    if (selectedTokens.value.length === 0) return;
-
+  const batchBuyDreamItems = () => runAccountBatch(deps, "梦境购物", async (context) => {
+    const { send } = context;
+    const purchaseList = batchSettings.dreamPurchaseList;
+    if (!Array.isArray(purchaseList) || !purchaseList.length) {
+      return { status: "skip", reason: "云端未配置梦境购买商品" };
+    }
     if (!isDungeonOpen()) {
-      message.warning("当前不是梦境开放时间（周三/周四/周日/周一）");
-      return;
+      return { status: "skip", reason: "当前不是梦境开放时间（北京时间周三、周四、周日、周一）" };
     }
 
-    const purchaseList = batchSettings.dreamPurchaseList || [];
-    if (purchaseList.length === 0) {
-      message.warning("请先在设置中配置购买清单");
-      return;
+    const { role } = await send("role_getroleinfo", {}, 15000);
+    const merchant = role?.dungeon?.merchant;
+    if (!merchant || typeof merchant !== "object") throw new Error("无法获取梦境商店数据");
+    if (!(Number(role.levelId) >= 4000)) return { status: "skip", reason: "未确认达到 4000 关，无法购买" };
+
+    const purchases = [];
+    for (const itemKey of purchaseList) {
+      const [id, index] = itemKey.split("-").map(Number);
+      const items = merchant[id];
+      if (!Array.isArray(items)) continue;
+      items.forEach((item, pos) => {
+        if (item === index) purchases.push({
+          id, index, pos,
+          name: merchantConfig[id].name + " · " + merchantConfig[id].items[index],
+        });
+      });
     }
-
-    isRunning.value = true;
-    shouldStop.value = false;
-
-    selectedTokens.value.forEach((id) => {
-      tokenStatus.value[id] = "waiting";
-    });
-
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
-      tokenStatus.value[tokenId] = "running";
-      const token = tokens.value.find((t) => t.id === tokenId);
-      try {
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== 开始梦境购买: ${token.name} ===`,
-          type: "info",
-        });
-        await ensureConnection(tokenId);
-
-        const roleInfo = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "role_getroleinfo",
-          {},
-          15000
-        );
-
-        if (!roleInfo || !roleInfo.role || !roleInfo.role.dungeon || !roleInfo.role.dungeon.merchant) {
-          throw new Error("无法获取梦境商店数据");
-        }
-
-        const merchantData = roleInfo.role.dungeon.merchant;
-        const levelId = roleInfo.role.levelId || 0;
-        let successCount = 0;
-        let failCount = 0;
-
-        const operations = [];
-
-        for (const itemKey of purchaseList) {
-          const [targetMerchantId, targetItemIndex] = itemKey.split("-").map(Number);
-
-          const merchantItems = merchantData[targetMerchantId];
-          if (merchantItems) {
-            for (let pos = 0; pos < merchantItems.length; pos++) {
-              if (merchantItems[pos] === targetItemIndex) {
-                operations.push({
-                  merchantId: targetMerchantId,
-                  index: targetItemIndex,
-                  pos: pos
-                });
-              }
-            }
-          }
-        }
-        operations.sort((a, b) => {
-          if (a.merchantId !== b.merchantId) return a.merchantId - b.merchantId;
-          return b.pos - a.pos;
-        });
-
-        for (const op of operations) {
-          if (shouldStop.value) break;
-
-          if (levelId < 4000) {
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 关卡数小于4000，无法购买`,
-              type: "warning",
-            });
-            return;
-          }
-
-          try {
-
-            const response = await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "dungeon_buymerchant",
-              {
-                id: op.merchantId,
-                index: op.index,
-                pos: op.pos,
-              },
-              5000
-            );
-
-            if (response && response.reward) {
-              successCount++;
-              const merchantName = merchantConfig[op.merchantId] ? merchantConfig[op.merchantId].name : `商人${op.merchantId}`;
-              const itemName = merchantConfig[op.merchantId] && merchantConfig[op.merchantId].items[op.index] ? merchantConfig[op.merchantId].items[op.index] : `商品${op.index}`;
-
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 购买成功: ${merchantName} - ${itemName}`,
-                type: "success",
-              });
-            } else {
-              failCount++;
-            }
-          } catch (err) {
-            failCount++;
-          }
-          await new Promise((r) => setTimeout(r, 500));
-        }
-
-        tokenStatus.value[tokenId] = "completed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== ${token.name} 梦境购买完成: 成功${successCount}, 失败${failCount} ===`,
-          type: "success",
-        });
-      } catch (error) {
-        console.error(error);
-        tokenStatus.value[tokenId] = "failed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 梦境购买失败: ${error.message || "未知错误"}`,
-          type: "error",
-        });
-      } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
-          type: "info",
-        });
-      }
-    });
-
-    await Promise.all(taskPromises);
-    isRunning.value = false;
-    currentRunningTokenId.value = null;
-    message.success("批量梦境购买结束");
-  };
+    purchases.sort((a, b) => a.id - b.id || b.pos - a.pos);
+    return runShopPurchases(context, purchases, async ({ id, index, pos }) => {
+      const reply = await send("dungeon_buymerchant", { id, index, pos }, 5000);
+      if (reply?.error || !reply?.reward) throw new Error(reply?.error || "游戏未返回购买奖励");
+      return { status: "ok", reason: "游戏返回购买奖励" };
+    }, 500);
+  });
 
   return {
     batchmengjing,

@@ -1,11 +1,14 @@
 (() => {
   const query = new URLSearchParams(window.location.search);
   const page = document.documentElement;
-  const sameOriginWindow = window.parent === window || Boolean(window.frameElement);
+  const standalone = window.parent === window;
+  const sameOriginWindow = standalone || Boolean(window.frameElement);
+  const standalonePagesGame = standalone && page.hasAttribute("data-ls-relay");
   const showScriptTools = sameOriginWindow && page.hasAttribute("data-single-game") &&
-    query.get("showScriptTools") === "1" && query.get("android_no_scripts") !== "1";
+    (standalonePagesGame || query.get("showScriptTools") === "1") &&
+    query.get("android_no_scripts") !== "1";
   if (showScriptTools) page.setAttribute("data-pc-script-tools", "");
-  if (window.parent === window || query.get("showTools") === "1") return;
+  if (standalone || query.get("showTools") === "1") return;
 
   const style = document.createElement("style");
   const hidden = showScriptTools ? "#binTool,#binToast" : "#binTool,#binToast,#script-tool-toggle,#script-tool-container,#script-confirm";

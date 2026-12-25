@@ -1,20 +1,18 @@
 # Cloudflare Pages 自定义响应头配置
+# 注意：生产为 advanced mode（dist/_worker.js 接管全部请求），_headers 对 worker 响应不生效，
+# 实际缓存策略由 worker.js 的 withCachePolicy() 实施；本文件仅作为无 worker 环境的兜底，值需与之一致。
 
-# 全局安全头
+# 全局默认：安全头 + 不缓存（HTML 与未指纹化文件每次 revalidate，杜绝旧 HTML 引用旧 hash chunk）
 /*
   X-Frame-Options: SAMEORIGIN
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Cache-Control: no-cache
 
-# 静态资源缓存
+# Vite 指纹化产物：长缓存（用 detach 语法覆盖全局规则，避免 Cache-Control 值被拼接）
 /assets/*
-  Cache-Control: public, max-age=31536000, immutable
-
-/*.js
-  Cache-Control: public, max-age=31536000, immutable
-
-/*.css
+  ! Cache-Control
   Cache-Control: public, max-age=31536000, immutable
 
 /*.png

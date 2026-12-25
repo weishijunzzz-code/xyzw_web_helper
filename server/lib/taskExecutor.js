@@ -384,9 +384,11 @@ export async function executeSelectedTasks(task, deps, modules) {
       } else if (taskName === 'batchJoinClub') {
         await fn(settings.joinClubId, settings.joinClubReason);
       } else if (taskName === 'executeWarguessStoreBuy') {
-        await fn({ goodsIds: settings.warguessGoodsIds || [] });
+        const goodsIds = deps.batchSettings?.warguessStorePurchaseList ?? settings.warguessGoodsIds;
+        await fn({ goodsIds: Array.isArray(goodsIds) ? goodsIds : [] });
       } else if (taskName === 'activityShopBuy') {
-        await fn({ goodsIndices: settings.blackMarketGoodsIndices || [] });
+        const goodsIndices = deps.batchSettings?.activityShopPurchaseList ?? settings.blackMarketGoodsIndices;
+        await fn({ goodsIndices: Array.isArray(goodsIndices) ? goodsIndices : [] });
       } else {
         await fn();
       }

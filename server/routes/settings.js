@@ -1,9 +1,33 @@
 import { Router } from 'express';
+import { normalizeCloudShopList, readCloudShopSettings } from '../../src/utils/batch/cloudShopSettings.js';
 
 const isRunHistoryKey = key => typeof key === 'string' && (key.startsWith('cloud-run:') || key.startsWith('cloud-runs:'));
 
 export function settingsRoutes(db) {
   const r = Router();
+
+  r.get('/cloud-batch', (req, res) => {
+    res.json({ value: readCloudShopSettings(db.getKV('batchSettings', req.userId)) });
+  });
+
+  r.put('/cloud-batch', (req, res) => {
+    const value = req.body?.value;
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length) {
+      return res.status(400).json({ error: '请选择要保存的购买清单' });
+    }
+    let lists;
+    try {
+      lists = Object.fromEntries(Object.entries(value).map(([key, list]) => [
+        key, normalizeCloudShopList(key, list),
+      ]));
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
+    const current = db.getKV('batchSettings', req.userId);
+    const settings = current && typeof current === 'object' && !Array.isArray(current) ? { ...current, ...lists } : lists;
+    db.setKV('batchSettings', settings, req.userId);
+    res.json({ value: readCloudShopSettings(settings) });
+  });
 
   r.get('/:key', (req, res) => {
     if (isRunHistoryKey(req.params.key)) return res.status(404).json({ error: 'not found' });

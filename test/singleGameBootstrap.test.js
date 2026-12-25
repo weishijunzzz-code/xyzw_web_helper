@@ -7,6 +7,7 @@ const readGameScript = name => readFile(new URL(`../public/game/${name}`, import
 const [bootstrap, main, singlePage] = await Promise.all(
   ['single-game-bootstrap.js', 'main.2a00e.js', 'index.html'].map(readGameScript),
 );
+const embeddedHud = await readGameScript('embedded-hud.js');
 const bootSource = main.slice(main.indexOf('window.boot ='));
 const origin = 'https://localhost';
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -18,7 +19,10 @@ function runGame({ errorAt, search = '', mobile = false, browserType = 'test-bro
   const executed = [];
   const fullscreen = [];
   const error = new Error('Mock external loading error');
-  const document = { getElementById(id) { return { splash, GameCanvas: canvas }[id]; } };
+  const document = {
+    documentElement: { hasAttribute: () => false },
+    getElementById(id) { return { splash, GameCanvas: canvas }[id]; },
+  };
   const window = {
     parent: { postMessage: (payload, targetOrigin) => messages.push({ payload, targetOrigin }) },
     location: { origin, search },
@@ -79,8 +83,33 @@ test('the legacy single-game document installs the shared startup after the runt
   const scripts = [...singlePage.matchAll(/<script\s+src="([^"]+)"/g)].map(([, name]) => name);
   assert(scripts.indexOf('embedded-game-http.js') < scripts.indexOf('main.2a00e.js'));
   assert(scripts.indexOf('cocos2d-js-min.a5841.js') >= 0);
-  assert.equal(scripts.at(-1), 'single-game-bootstrap.js');
+  assert.match(scripts.at(-1), /^single-game-bootstrap\.js\?v=/);
   assert.doesNotMatch(singlePage, /window\.boot\s*\(/);
+});
+
+test('the Pages runtime marker enables scripts in a directly opened game', () => {
+  const fixtures = [
+    [true, '?bin_id=fixture', true],
+    [true, '?bin_id=fixture&android_no_scripts=1', false],
+    [false, '?bin_id=fixture', false],
+    [false, '?bin_id=fixture&showScriptTools=1', true],
+  ];
+  for (const [runtimeEnabled, search, expected] of fixtures) {
+    const attributes = new Set(['data-single-game']);
+    if (runtimeEnabled) attributes.add('data-ls-relay');
+    const window = { location: { origin, search } };
+    window.parent = window;
+    const document = {
+      readyState: 'loading',
+      addEventListener() {},
+      documentElement: {
+        hasAttribute: name => attributes.has(name),
+        setAttribute: name => attributes.add(name),
+      },
+    };
+    vm.runInNewContext(embeddedHud, { window, document, URLSearchParams });
+    assert.equal(attributes.has('data-pc-script-tools'), expected, search);
+  }
 });
 
 test('shared boot runs the native login hook before the scene and resolves after scene activation', async () => {

@@ -19,7 +19,7 @@ const expectedRuntimeFiles = [
   "game-defines.a175e.js",
   "main.2a00e.js",
   "cocos2d-js-min.a5841.js",
-  "xh.js",
+  "xh.js?v=ls-pages-5",
   "sh1.js",
   "diagnose_require.js",
 ];

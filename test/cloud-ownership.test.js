@@ -120,6 +120,29 @@ test('repeat import refreshes the same owner, leaves foreign data untouched and 
   assert.deepEqual(db.getBinData(account.id, 'owner-a'), binary);
 });
 
+test('cloud shop settings merge only validated lists and stay isolated by owner', async () => {
+  const router = settingsRoutes(db);
+  const write = (value) => request(router, 'shop-owner', 'PUT', '/cloud-batch', { body: { value } });
+  db.setKV('batchSettings', { commandDelay: 700, dreamPurchaseList: ['1-5'] }, 'shop-owner');
+  const saved = await write({
+    activityShopPurchaseList: [0, 4, 4],
+    warguessStorePurchaseList: [],
+    blackMarketPurchaseList: [{ itemId: 1012, discount: 7 }],
+  });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.payload.value, {
+    dreamPurchaseList: ['1-5'],
+    activityShopPurchaseList: [0, 4],
+    warguessStorePurchaseList: [],
+    blackMarketPurchaseList: [{ itemId: 1012, discount: 7, note: '黄金鱼竿' }],
+  });
+  assert.equal(db.getKV('batchSettings', 'shop-owner').commandDelay, 700);
+  assert.equal((await write({ dreamPurchaseList: ['9-1'], activityShopPurchaseList: [] })).status, 400);
+  assert.equal((await write({ commandDelay: 900 })).status, 400);
+  assert.deepEqual((await request(router, 'shop-owner', 'GET', '/cloud-batch')).payload, saved.payload);
+  assert.deepEqual((await request(router, 'other-shop-owner', 'GET', '/cloud-batch')).payload.value, {});
+});
+
 test('settings stay isolated by owner, and seed only when absent', async () => {
   const router = settingsRoutes(db);
   const save = (userId, key, value, ifAbsent = false) => request(router, userId, 'PUT', `/${key}`, { body: { value, ifAbsent } });

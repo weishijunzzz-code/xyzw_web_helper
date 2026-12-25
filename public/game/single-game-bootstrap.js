@@ -17,6 +17,10 @@
     if (window.parent !== window) {
       window.parent.postMessage({ channel: "single-game", version: 1, type, code }, window.location.origin);
     }
+    if (document.documentElement.hasAttribute('data-pc-script-tools')) {
+      document.documentElement.dataset.gameStartupState = type;
+      window.dispatchEvent(new Event('pc-game-startup-settled'));
+    }
   }
 
   const disableAutoFullscreen = new URLSearchParams(window.location.search).get("android_no_scripts") === "1" ||

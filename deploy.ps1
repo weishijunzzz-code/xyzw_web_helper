@@ -1,7 +1,7 @@
 ﻿# xyzw-web-helper Windows 一键部署脚本（三合一）
 #
 # 用法：
-#   .\deploy.ps1 -Pack        # 本地（开发机）：打包 zip（自动排除 node_modules/运行数据）
+#   .\deploy.ps1 -Pack        # 本地（开发机）：打包到 .cache\releases，只保留最新 ZIP
 #   .\deploy.ps1              # 目标机：智能发布（环境缺啥装啥 → 构建 → 依赖 → 服务没装就装/已装就重启）
 #   .\deploy.ps1 -Setup       # 目标机：仅环境准备（Node 22 + NSSM + 防火墙）
 #   .\deploy.ps1 -Install     # 目标机：发布并强制重新注册服务（改服务配置时用）
@@ -14,7 +14,8 @@ param(
     [switch]$Setup,
     [switch]$Install,
     [string]$ProjectDir = $PSScriptRoot,
-    [int]$Port = 3001
+    [int]$Port = 3001,
+    [string]$PackOutput
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,11 +29,79 @@ function Test-Admin {
 }
 
 # ---------- 打包（本地开发机用，无需管理员） ----------
+function Get-CachedReleasePackages {
+    param([string]$Source)
+
+    $cachePath = Join-Path $Source '.cache'
+    $cache = Get-Item -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue
+    $releases = Get-Item -LiteralPath (Join-Path $cachePath 'releases') -Force -ErrorAction SilentlyContinue
+    if (!$cache -or !$releases -or !$releases.PSIsContainer -or
+        (($cache.Attributes -bor $releases.Attributes) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        return
+    }
+
+    $pendingDirs = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pendingDirs.Push($releases)
+    while ($pendingDirs.Count -gt 0) {
+        $directory = $pendingDirs.Pop()
+        try {
+            $items = Get-ChildItem -LiteralPath $directory.FullName -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "无法检查发布缓存目录: $($directory.FullName)。$($_.Exception.Message)"
+            continue
+        }
+        foreach ($item in $items) {
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            if ($item.PSIsContainer) {
+                # 解压校验目录中的项目副本不属于发布制品目录。
+                if ($item.Name -notin @('.git', 'node_modules', 'xyzw-web-helper')) { $pendingDirs.Push($item) }
+            } elseif ($item.Extension -eq '.zip' -and $item.Name -notlike '*.tmp.zip') {
+                $item
+            }
+        }
+    }
+}
+
+function Remove-PreviousReleasePackages {
+    param([string]$Source, [string[]]$Directories, [string]$KeepPath)
+
+    $releaseName = '^xyzw-web-helper(?:-src)?(?:-\d{4}-\d{2}-\d{2}(?:-[a-z0-9-]+)?)?\.zip$'
+    $oldFiles = @(
+        foreach ($directory in ($Directories | Sort-Object -Unique)) {
+            $resolvedDirectory = (Resolve-Path -LiteralPath $directory).ProviderPath
+            foreach ($file in (Get-ChildItem -LiteralPath $resolvedDirectory -File -Filter '*.zip' -Force)) {
+                if ($file.Name -match $releaseName -and $file.DirectoryName -eq $resolvedDirectory) { $file }
+            }
+        }
+        Get-CachedReleasePackages -Source $Source
+    )
+    foreach ($file in ($oldFiles | Sort-Object FullName -Unique)) {
+        if ($file.FullName -eq $KeepPath -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        try {
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+            Write-Host "已删除旧部署包: $($file.FullName)"
+        } catch {
+            Write-Warning "无法删除旧部署包: $($file.FullName)。$($_.Exception.Message)"
+        }
+    }
+}
+
 function Pack-Release {
-    $ZipName = "xyzw-web-helper-src.zip"
     $source = (Resolve-Path -LiteralPath $ProjectDir).ProviderPath
-    $outputDir = Split-Path -Parent $source
-    $ZipPath = Join-Path $outputDir $ZipName
+    $sourceParent = Split-Path -Parent $source
+    $zipName = if ($PackOutput) { [IO.Path]::GetFileName($PackOutput) } else { 'xyzw-web-helper-src.zip' }
+    if ([IO.Path]::GetExtension($zipName) -ne '.zip' -or $zipName -like '*.tmp.zip') {
+        throw '部署包文件名必须以 .zip 结尾，且不能是 .tmp.zip。'
+    }
+    $cachePath = Join-Path $source '.cache'
+    $outputDir = Join-Path $cachePath 'releases'
+    foreach ($directory in @($cachePath, $outputDir)) {
+        $folder = [IO.Directory]::CreateDirectory($directory)
+        if (($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "部署包输出目录不能是链接: $directory"
+        }
+    }
+    $ZipPath = Join-Path $outputDir $zipName
     $id = [guid]::NewGuid().ToString('N')
     $tempDir = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
     $staging = Join-Path $tempDir "xyzw-release-$id"
@@ -43,12 +112,16 @@ function Pack-Release {
     Write-Host "输出: $ZipPath"
 
     # 目录名匹配任意层级。项目相对路径只排除对应的本地数据和打包产物。
-    $excludeDirs = @('node_modules', '.git', '.trae', '.agents', '.codex', '.aws', 'dist-ssr', '.deploy-backend-*')
+    $excludeDirs = @(
+        'node_modules', '.git', '.trae', '.agents', '.codex', '.aws', '.claude', '.zcode',
+        '.cache', '.wrangler', '.screenshots', '.idea', 'playwright-report', 'dist-ssr', '.deploy-backend-*'
+    )
     $excludeDirs += @(
         'desktop\.work', 'desktop\web', 'desktop\release',
         'android\.gradle', 'android\build', 'android\app\build', 'android\app\.cxx',
         'android\app\.externalNativeBuild', 'android\capacitor-cordova-android-plugins',
-        'ios\App\build', 'ios\App\Pods', 'ios\App\output', 'ios\DerivedData',
+        'android\app\src\main\assets\public',
+        'ios\App\App\public', 'ios\App\build', 'ios\App\Pods', 'ios\App\output', 'ios\DerivedData',
         'ios\capacitor-cordova-ios-plugins',
         'server\data', 'server\logs', 'xyzw_data', 'coverage', 'test-results', 'wms'
     ) | ForEach-Object { Join-Path $source $_ }
@@ -77,10 +150,29 @@ function Pack-Release {
         if ($LASTEXITCODE -ne 0) {
             throw "压缩部署 ZIP 失败（tar 退出码 $LASTEXITCODE），请检查上面的错误。"
         }
-        if ([IO.File]::Exists($ZipPath)) {
-            [IO.File]::Replace($pendingZip, $ZipPath, [NullString]::Value)
-        } else {
-            [IO.File]::Move($pendingZip, $ZipPath)
+        # 并行打包时，发布与清理必须一起执行，避免两个进程各自删除对方的新包。
+        $publishLock = [Threading.Mutex]::new($false, 'Local\xyzw-web-helper-pack')
+        try {
+            try {
+                if (-not $publishLock.WaitOne([TimeSpan]::FromSeconds(30))) {
+                    throw '等待另一个部署包完成发布超时。'
+                }
+            } catch [Threading.AbandonedMutexException] {
+                # 上一次发布异常退出，当前进程已取得锁。
+            }
+            try {
+                if ([IO.File]::Exists($ZipPath)) {
+                    [IO.File]::Replace($pendingZip, $ZipPath, [NullString]::Value)
+                } else {
+                    [IO.File]::Move($pendingZip, $ZipPath)
+                }
+                Remove-PreviousReleasePackages -Source $source -Directories @($source, $sourceParent) -KeepPath $ZipPath
+                $sizeMB = [math]::Round((Get-Item -LiteralPath $ZipPath).Length / 1MB, 1)
+            } finally {
+                $publishLock.ReleaseMutex()
+            }
+        } finally {
+            $publishLock.Dispose()
         }
     } finally {
         if (Test-Path -LiteralPath $pendingZip -PathType Leaf) {
@@ -109,7 +201,6 @@ function Pack-Release {
         }
     }
 
-    $sizeMB = [math]::Round((Get-Item -LiteralPath $ZipPath).Length / 1MB, 1)
     Write-Host "`n打包完成: $ZipPath ($sizeMB MB)" -ForegroundColor Green
     Write-Host "下一步:"
     Write-Host "  1. 把 zip 拷到目标机（远程桌面直接复制粘贴），解压到部署目录"
