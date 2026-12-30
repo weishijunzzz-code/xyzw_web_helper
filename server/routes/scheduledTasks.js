@@ -1,6 +1,6 @@
 import { Cron } from 'croner';
 import { Router } from 'express';
-import { getRun, listRuns, prepareRetry } from '../lib/executionHistory.js';
+import { getRun, listRuns, prepareRetry, visibleRunState } from '../lib/executionHistory.js';
 import { gameLogger } from '../lib/logger.js';
 import { createScheduledRunQueue, executeAndPersistRun } from '../lib/scheduledRunQueue.js';
 import { executeScheduledTask } from '../lib/taskExecutor.js';
@@ -72,7 +72,8 @@ export function scheduledTaskRoutes(db, gameManager, {
     }
     res.json(db.getAllScheduledTasks(req.userId).map(task => {
       const active = activeByTask.get(task.id);
-      return { ...task, ...scheduleInfo(task), activeRunId: active?.runId ?? null, activeRunState: active?.state ?? null };
+      const activeState = active?.state === 'running' ? visibleRunState(getRun(db, req.userId, task.id, active.runId)) : active?.state;
+      return { ...task, ...scheduleInfo(task), activeRunId: active?.runId ?? null, activeRunState: activeState ?? active?.state ?? null };
     }));
   });
 
@@ -126,7 +127,12 @@ export function scheduledTaskRoutes(db, gameManager, {
     if (!findTask(req.userId, req.params.id)) return res.status(404).json({ error: 'not found' });
     const run = getRun(db, req.userId, req.params.id, req.params.runId);
     if (!run) return res.status(404).json({ error: 'not found' });
-    res.json(run);
+    res.json({ ...run, state: visibleRunState(run) });
+  });
+  r.post('/:id/runs/:runId/stop', (req, res) => {
+    if (!findTask(req.userId, req.params.id)) return res.status(404).json({ error: 'not found' });
+    const result = queue.stop(req.userId, req.params.id, req.params.runId);
+    return result ? res.json(result) : res.status(404).json({ error: 'not found' });
   });
   r.post('/:id/retry', (req, res) => {
     if (!findTask(req.userId, req.params.id)) return res.status(404).json({ error: 'not found' });

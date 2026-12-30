@@ -24,6 +24,7 @@ export async function runAccountBatch(deps, name, operation) {
         else {
           tokenStatus.value[id] = "running";
           outcome = await operation({
+            tokenId: id,
             send: (cmd, params = {}, timeout = 8000) =>
               tokenStore.sendMessageWithPromise(id, cmd, params, timeout),
             log,

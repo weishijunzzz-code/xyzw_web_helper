@@ -127,6 +127,7 @@
             </template>
           </NAlert>
           <NAlert v-if="taskActionError" type="error" closable class="cloud-notice" @close="taskActionError = ''">{{ taskActionError }}</NAlert>
+          <NAlert v-if="stopError" type="error" class="cloud-notice" closable @close="stopError = ''">{{ stopError }}</NAlert>
           <div v-if="scheduledTasks.length" class="cloud-card-grid">
             <article v-for="t in scheduledTasks" :key="t.id" class="cloud-schedule-card" :class="{ 'cloud-schedule-disabled': t.enabled === false }">
               <div class="cloud-task-heading">
@@ -148,7 +149,13 @@
               <div class="cloud-card-actions">
                 <NButton v-if="t.lastResult || t.activeRunId" size="small" quaternary @click="openExecutionDetail(t)">执行详情</NButton>
                 <NButton size="small" quaternary @click="openExecutionDetail(t, true)">执行记录</NButton>
-                <NButton size="small" type="primary" secondary :disabled="tasksLocked" @click="runTaskNow(t)">立即执行</NButton>
+                <NPopconfirm v-if="canStopRun(t.activeRunState)" @positive-click="stopCloudRun(t.id, t.activeRunId)">
+                  <template #trigger>
+                    <NButton size="small" type="warning" quaternary :disabled="!!pendingStopRunId" :loading="pendingStopRunId === t.activeRunId">{{ stopRunLabel(t.activeRunState) }}</NButton>
+                  </template>
+                  {{ stopRunPrompt(t.activeRunState) }}
+                </NPopconfirm>
+                <NButton v-else-if="t.activeRunState !== 'stopping'" size="small" type="primary" secondary :disabled="tasksLocked" @click="runTaskNow(t)">立即执行</NButton>
                 <NButton size="small" quaternary :disabled="tasksLocked" @click="startEditTask(t)">编辑</NButton>
                 <NPopconfirm :disabled="tasksLocked" @positive-click="removeTask(t)">
                   <template #trigger><NButton size="small" type="error" quaternary :disabled="tasksLocked">删除</NButton></template>
@@ -172,6 +179,13 @@
           </p>
           <p v-if="currentRun" class="cloud-muted" :title="currentRun.dailyRewardVersion">运行编号 {{ currentRun.id }} · 领奖版本 {{ currentRun.dailyRewardVersion?.slice(0, 12) || '未记录' }}</p>
           <NAlert v-if="runError" type="error" class="cloud-notice">{{ runError }}</NAlert>
+          <NAlert v-if="stopError" type="error" class="cloud-notice">{{ stopError }}</NAlert>
+          <NPopconfirm v-if="canStopRun(currentRun?.state)" @positive-click="stopCloudRun(executionDetail.id, currentRun.id)">
+            <template #trigger>
+              <NButton size="small" type="warning" secondary :disabled="!!pendingStopRunId" :loading="pendingStopRunId === currentRun.id">{{ stopRunLabel(currentRun.state) }}</NButton>
+            </template>
+            {{ stopRunPrompt(currentRun.state) }}
+          </NPopconfirm>
           <NSpace v-if="historyEnabled" vertical class="cloud-notice">
             <NSelect :value="currentRun?.id" :options="runOptions" :loading="recordBusy" aria-label="执行记录" placeholder="选择执行记录" @update:value="chooseRun" />
             <NButton v-if="canLoadMoreRuns" size="small" :loading="recordBusy" @click="loadMoreRuns">加载更早记录</NButton>
@@ -215,9 +229,18 @@
                 <p>营地次数：开始已用 {{ account.camp.initialUsed ?? '未知' }} · 结束已用 {{ account.camp.finalUsed ?? '未知' }} · 剩余 {{ account.camp.remaining ?? '未知' }}</p>
                 <p v-if="account.camp.confirmedBattles != null">本轮已确认实战 {{ account.camp.confirmedBattles }} 场 · 确认消耗 {{ account.camp.usedThisRun }} 次</p>
                 <p>战斗响应 · 胜利 {{ account.camp.wins }} · 失败 {{ account.camp.losses }} · 结果不明 {{ account.camp.unknown }}</p>
-                <ul v-if="account.camp.battles?.length"><li v-for="(battle, battleIndex) in account.camp.battles" :key="battleIndex">区域{{ Math.ceil(battle.nodeId / 10) }} {{ battle.name }}：{{ outcomeLabels[battle.status] || '未确认' }}（模拟 {{ battle.simulatedWins }}/3 胜）</li></ul>
+                <p v-if="account.camp.firstConnectionIssue">首次连接异常 · {{ account.camp.firstConnectionIssue.stage }} · {{ account.camp.firstConnectionIssue.reason }}</p>
+                <p v-if="account.camp.restore">阵容恢复 · {{ account.camp.restore.reason }}</p>
+                <ul v-if="account.camp.battles?.length">
+                  <li v-for="(battle, battleIndex) in account.camp.battles" :key="battleIndex">
+                    区域{{ Math.ceil(battle.nodeId / 10) }} · 节点 {{ battle.nodeId }} · {{ battle.name }} · {{ battle.requestState === 'rejected' ? '游戏拒绝' : battle.status === 'ok' ? '胜利' : battle.status === 'error' ? '失败' : '结果未确认' }}（模拟 {{ battle.simulatedWins }}/3 胜）<span v-if="battle.reason"> · {{ battle.reason }}</span>
+                  </li>
+                </ul>
+                <ul v-if="account.camp.issues?.length" class="cloud-muted">
+                  <li v-for="(issue, issueIndex) in account.camp.issues" :key="issueIndex">{{ issue.stage }}<span v-if="issue.requestSent === false"> · 未发送</span> · {{ issue.reason }}</li>
+                </ul>
               </div>
-              <p v-if="account.attempts?.length">连接尝试 {{ account.attempts.length }} 次 · {{ account.submitted ? '已提交过业务命令' : '未提交业务命令' }}</p>
+              <p v-if="account.attempts?.length">连接尝试 {{ account.attempts.length }} 次<span v-if="!account.camp || !account.camp.issues"> · {{ account.submitted ? '已提交过业务命令' : '未提交业务命令' }}</span></p>
               <ul v-if="account.attempts?.length"><li v-for="attempt in account.attempts" :key="attempt.attempt">第 {{ attempt.attempt }} 次：{{ attempt.status === 'ok' ? '就绪' : attempt.reason }}</li></ul>
               <ul v-if="account.steps?.length"><li v-for="(step, stepIndex) in account.steps" :key="stepIndex">{{ step.name }}：{{ runOutcomeLabel(step.status) }}<span v-if="step.stage === 'not_started'"> · 尚未执行</span><span v-if="typeof step.requestSent === 'boolean'"> · {{ step.requestSent ? '已发送' : '未发送' }}<template v-if="step.serverRejected"> · 游戏拒绝</template><template v-if="step.verified"> · 已回读</template></span><span v-if="step.reason"> · {{ step.reason }}</span></li></ul>
             </div>
@@ -1318,7 +1341,7 @@ async function refreshExecutionHistory({ completedRunId, force = false } = {}) {
     runRows.value = pinnedRow && !rows.some(run => run.id === pinnedRow.id) ? [...rows, pinnedRow] : rows;
     runListOffset = rows.length;
     canLoadMoreRuns.value = rows.length === 20;
-    const active = rows.find(run => run.state === 'running') || rows.find(run => run.state === 'queued');
+    const active = rows.find(run => ['running', 'stopping'].includes(run.state)) || rows.find(run => run.state === 'queued');
     const runId = pinnedRunId || submittedRunId || active?.id || completedRunId || rows[0]?.id;
     if (runId) {
       if (currentRun.value?.id !== runId) currentRun.value = null;
@@ -1374,9 +1397,33 @@ async function submitFailedRetry() {
   finally { retrySubmitting.value = false; }
   return false;
 }
-const outcomeLabels = { ok: '成功', partial: '部分失败', error: '失败', skip: '跳过', unverified: '未确认', incomplete: '未完成' };
+const pendingStopRunId = ref(null);
+const stopError = ref("");
+const canStopRun = state => state === "queued" || state === "running";
+const stopRunLabel = state => state === "queued" ? "取消排队" : "停止本轮";
+const stopRunPrompt = state => state === "queued"
+  ? "取消这轮排队？后续定时照常触发。"
+  : "停止这轮执行？已发送的请求会核对结果，后续定时照常触发。";
+async function stopCloudRun(taskId, runId) {
+  if (!runId || pendingStopRunId.value) return;
+  pendingStopRunId.value = runId;
+  stopError.value = "";
+  try {
+    const result = await scheduledTasksApi.stop(taskId, runId);
+    const task = scheduledTasks.value.find(item => item.id === taskId && item.activeRunId === runId);
+    if (result.state === "stopping" && task) task.activeRunState = "stopping";
+    if (executionDetail.value?.id === taskId && currentRun.value?.id === runId) pinnedRunId = runId;
+    await Promise.all([refreshTasks(), executionDetail.value?.id === taskId
+      ? refreshExecutionHistory({ completedRunId: runId, force: true }) : undefined]);
+  } catch (error) {
+    stopError.value = `停止执行失败：${error.response?.data?.error || error.message}`;
+  } finally {
+    pendingStopRunId.value = null;
+  }
+}
+const outcomeLabels = { ok: '成功', partial: '部分失败', error: '失败', skip: '跳过', unverified: '未确认', incomplete: '未完成', stopped: '已停止' };
 function activeRunLabel(state) {
-  return { queued: '排队中', running: '执行中' }[state];
+  return { queued: '排队中', running: '执行中', stopping: '正在停止' }[state];
 }
 function runOutcomeLabel(status) {
   return activeRunLabel(status) || outcomeLabels[status] || '未确认';

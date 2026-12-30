@@ -19,10 +19,12 @@ function retainInterruptedItems(progress) {
   return { entries, active: [] };
 }
 
-async function executeRun(run, userId, db, gameManager, execute, onCheckpoint) {
+async function executeRun(run, userId, db, gameManager, execute, onCheckpoint, stopSignal) {
   let pendingSave = Promise.resolve();
   const checkpoint = onCheckpoint ? {
     progress: run.progress,
+    isStopped: () => Boolean(run.stopRequestedAt),
+    stopSignal,
     onCheckpoint(progress) {
       pendingSave = pendingSave.then(() => onCheckpoint(progress));
       return pendingSave;
@@ -41,6 +43,14 @@ async function executeRun(run, userId, db, gameManager, execute, onCheckpoint) {
     }
     return { version: 2, status: 'error', success: false, error: error.message };
   }
+}
+
+function stoppedResult(run, completed) {
+  const reason = run.startedAt ? '用户停止本轮，剩余步骤未执行' : '用户取消排队，未执行';
+  const summary = completed?.summary;
+  const entries = retainInterruptedItems(run.progress || { entries: [], active: [] }).entries;
+  const results = summary?.results ?? summarizeScheduledAccounts(run.snapshot, entries, reason, true);
+  return persistedResult({ ...summary, status: 'stopped', reason, results });
 }
 
 function finishRun(db, userId, run, result, updatePlan) {
@@ -76,6 +86,7 @@ const selectionKey = selection => JSON.stringify(selection.map(({ tokenId, task 
 
 export function createScheduledRunQueue(db, gameManager, execute) {
   const working = new Set();
+  const running = new Map();
 
   async function saveProgress(userId, run, progress) {
     for (;;) {
@@ -106,11 +117,12 @@ export function createScheduledRunQueue(db, gameManager, execute) {
           if (completed) {
             const { run, result } = completed;
             const lastResult = db.scheduledRunTransaction(() => {
-              const saved = finishRun(db, userId, run, result, true);
+              const saved = finishRun(db, userId, run, run.stopRequestedAt ? stoppedResult(run, result) : result, true);
               db.removeScheduledRunFromQueue(userId, run.id);
               return saved;
             });
             completed = null;
+            running.delete(run.id);
             notifyComplete(gameManager, userId, run, lastResult);
             continue;
           }
@@ -121,6 +133,10 @@ export function createScheduledRunQueue(db, gameManager, execute) {
           if (!run) {
             gameLogger.error(`[云端任务] 队列中的执行记录不存在: ${next.runId}`);
             db.removeScheduledRunFromQueue(userId, next.runId);
+            continue;
+          }
+          if (run.stopRequestedAt) {
+            completed = { run, result: stoppedResult(run) };
             continue;
           }
           if (next.state === 'running' && !run.progress) {
@@ -136,8 +152,12 @@ export function createScheduledRunQueue(db, gameManager, execute) {
             saveRun(db, userId, run);
             db.startScheduledRun(userId, run.id);
           });
+          const stopController = new AbortController();
+          running.set(run.id, { run, stopController });
           notifyState(userId, run);
-          completed = { run, result: await executeRun(run, userId, db, gameManager, execute, progress => saveProgress(userId, run, progress)) };
+          const result = await executeRun(run, userId, db, gameManager, execute,
+            progress => saveProgress(userId, run, progress), stopController.signal);
+          completed = { run, result };
         } catch (error) {
           // Keep a completed outcome in memory until the commit succeeds, without running it again.
           gameLogger.error(`[云端任务] 队列写入或读取失败，将重试: ${error.message}`);
@@ -193,5 +213,37 @@ export function createScheduledRunQueue(db, gameManager, execute) {
     }
   }
 
-  return { submit, cancelQueued, wake };
+  function stop(userId, taskId, runId) {
+    const response = db.scheduledRunTransaction(() => {
+      const run = getRun(db, userId, taskId, runId);
+      if (!run) return null;
+      if (run.state === 'finished') return { runId, state: 'finished', status: run.result?.status };
+      const entry = db.listScheduledRunQueue(userId, taskId).find(row => row.runId === runId);
+      if (!entry) return null;
+      if (run.stopRequestedAt) return { runId, state: 'stopping' };
+      run.stopRequestedAt = new Date().toISOString();
+      if (entry.state === 'queued') {
+        const result = finishRun(db, userId, run, stoppedResult(run), false);
+        db.removeScheduledRunFromQueue(userId, runId);
+        return { runId, state: 'finished', status: 'stopped', canceled: { run, result } };
+      }
+      saveRun(db, userId, run);
+      return { runId, state: 'stopping', requestedAt: run.stopRequestedAt };
+    });
+    if (!response) return null;
+    const { canceled, requestedAt, ...result } = response;
+    if (requestedAt) {
+      const live = running.get(runId);
+      if (live) {
+        live.run.stopRequestedAt = requestedAt;
+        live.stopController.abort();
+      }
+      notifyState(userId, { id: runId, taskId, state: 'stopping' });
+    }
+    if (canceled) notifyComplete(gameManager, userId, canceled.run, canceled.result);
+    wake(userId);
+    return result;
+  }
+
+  return { submit, cancelQueued, stop, wake };
 }

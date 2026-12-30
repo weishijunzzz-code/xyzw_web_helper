@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { campCalendar, campVictory, runCampChallenge } from '../server/lib/batch/campChallengeRunner.js';
+import { createAccountSession } from '../server/lib/accountSessions.js';
 import { accountSummary, persistedResult } from '../server/lib/executionResults.js';
 import { executeSelectedTasks } from '../server/lib/taskExecutor.js';
 
@@ -112,12 +113,96 @@ test('stale defeated target is re-evaluated, never attacked with cached challeng
   const f = fixture({ nodes: [11, 12], onRead(state) { if (state.reads === 3) state.defenders[11].defeated = true; } });
   await f.run(); assert.deepEqual(f.state.attacks, [12]);
 });
+test('a confirmed win is not repeated while the board still reports the same target state', async () => {
+  const f = fixture({ used: 8, nodes: [11, 12], attack(_params, state) {
+    state.used++;
+    return { battleData: { result: { isWin: true } } };
+  } });
+  const result = await f.run();
+  assert.deepEqual(f.state.attacks, [11, 12]);
+  assert.equal(result.camp.confirmedBattles, 2);
+});
+
+test('a delayed change in used attempts cancels the pending 13000070 retry', async () => {
+  const f = fixture({ used: 0, attack() { return { code: 13000070 }; }, onRead(state) {
+    if (state.reads === 6) state.used++;
+  } });
+  const result = await f.run();
+  assert.deepEqual(f.state.attacks, [11]);
+  assert.equal(result.camp.finalUsed, 1);
+  assert.match(result.reason, /13000070.*次数已变化/);
+});
+
+test('a completed formation switch with a lost response is safely restored without issuing a battle', async () => {
+  let slot = 1;
+  const writes = [];
+  const base = fixture();
+  const baseSend = async cmd => {
+    if (cmd === 'presetteam_getinfo') return { presetTeamInfo: { useTeamId: slot,
+      presetTeamInfo: { [slot]: { teamInfo: { 0: { heroId: 101 } }, lordWeaponId: 8 } } } };
+    if (cmd === 'role_getroleinfo') return { role: { lordWeaponId: 8 } };
+    if (cmd === 'club_getinfo') {
+      const day = campCalendar(new Date('2026-11-17T04:00:00Z'));
+      return { club: { oppoMap: { [day.weekday]: { defenders: base.state.defenders } } }, siege: { attackMap: {} } };
+    }
+    throw new Error('Unexpected ' + cmd);
+  };
+  const result = await runCampChallenge({
+    now: () => new Date('2026-11-17T04:00:00Z'), settings: { arenaFormation: 2 },
+    async send(cmd, params) {
+      if (cmd !== 'presetteam_saveteam') return baseSend(cmd);
+      writes.push(params.teamId);
+      slot = params.teamId;
+      if (slot === 2) throw new Error('请求超时');
+      return {};
+    },
+  });
+  assert.deepEqual(writes, [2, 1]);
+  assert.equal(result.camp.restore.status, 'ok');
+  assert.equal(result.camp.battles.length, 0);
+  assert.match(result.reason, /请求超时/);
+});
+
 test('stored formation, heroes, weapon and pet agree and the original slot is restored', async () => {
   const f = fixture(); const result = await f.run({ arenaFormation: 2 });
   assert.equal(result.status, 'ok'); assert.equal(f.state.slot, 1);
   const params = f.calls.find(c => c.cmd === 'club_attack').params.teamSetParams;
   assert.deepEqual(params, { battleTeam: { 0: 102 }, lordWeaponId: 8, petUId: 'pet-9' });
 });
+test('formation cleanup can reconnect after normal attempts are spent and the run is stopped', async () => {
+  let connected = true, stopped = false, slot = 2, now = 0, reconnects = 0;
+  const writes = [];
+  const game = {
+    getWebSocketStatus: () => connected ? 'connected' : 'disconnected',
+    connect() { reconnects++; connected = true; },
+    disconnect() { connected = false; },
+    async sendMessageWithPromise(_id, cmd, params, _timeout, options) {
+      options.validateBeforeSend?.();
+      if (cmd === 'role_getroleinfo') return { role: { roleId: 1 } };
+      if (cmd === 'presetteam_getinfo') return { presetTeamInfo: { useTeamId: slot } };
+      if (cmd === 'presetteam_saveteam') { writes.push(params.teamId); slot = params.teamId; }
+      return {};
+    },
+  };
+  const session = createAccountSession(game, 'owner', 'a', {
+    now: () => now, wait: async ms => { now += ms; }, isStopped: () => stopped,
+  });
+  for (let index = 0; index < 3; index++) {
+    await session.ensure();
+    session.invalidate();
+  }
+  connected = false;
+  await assert.rejects(session.ensure(), /连接尝试已用尽/);
+  stopped = true;
+  assert.equal((await session.restoreCampFormation(1, 2)).status, 'ok');
+  assert.deepEqual(writes, [1]);
+  assert.equal(reconnects, 1);
+  slot = 3;
+  assert.equal((await session.restoreCampFormation(1, 2)).status, 'skip');
+  assert.equal(slot, 3);
+  assert.deepEqual(writes, [1]);
+});
+
 test('server-declared exhaustion is authoritative; already exhausted days do not launch a challenge', async () => {
   const full = fixture({ used: 10 });
   const alreadyFull = await full.run();

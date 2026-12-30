@@ -22,10 +22,12 @@ export function createRun(db, userId, task, { parentRunId = null, selection = nu
   db.setKV?.(indexKey(task.id), [{ id: run.id, parentRunId, startedAt: run.startedAt, ...(source ? { source, queuedAt: run.queuedAt } : {}) }, ...index], userId);
   return run;
 }
+export const visibleRunState = run => run?.state === 'running' && run.stopRequestedAt ? 'stopping' : run?.state;
+
 export function listRuns(db, userId, taskId, offset = 0) {
   return (db.getKV?.(indexKey(taskId), userId) || []).slice(offset, offset + 20).map(item => {
     const run = getRun(db, userId, taskId, item.id);
-    return { ...item, startedAt: run?.startedAt ?? item.startedAt, state: run?.state || 'unknown', status: run?.result?.status,
+    return { ...item, startedAt: run?.startedAt ?? item.startedAt, state: visibleRunState(run) || 'unknown', status: run?.result?.status,
       finishedAt: run?.finishedAt, dailyRewardVersion: run?.dailyRewardVersion };
   });
 }

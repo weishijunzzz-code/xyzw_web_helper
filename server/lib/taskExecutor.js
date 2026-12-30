@@ -190,7 +190,7 @@ function createTaskEnvironment(task, userId, db, gameManager, session) {
 }
 
 // All trigger paths use this scheduler. Account leases are held outside module cleanup.
-export async function executeScheduledTask(task, userId, db, gameManager, { progress, onCheckpoint, accountSessionOptions, dailyRewardOptions } = {}) {
+export async function executeScheduledTask(task, userId, db, gameManager, { progress, onCheckpoint, accountSessionOptions, dailyRewardOptions, isStopped = () => false, stopSignal } = {}) {
   const ids = [...new Set(task.tokenIds || [])];
   const selected = [...new Set(task.settings?.selectedTasks || [])];
   if (!ids.length || !selected.length) return { status: 'skip', reason: '未选择账号或任务', results: [] };
@@ -225,14 +225,16 @@ export async function executeScheduledTask(task, userId, db, gameManager, { prog
     return dailyConfigRequest;
   };
   const runAccount = async (id, names) => {
-    const release = await acquireAccount(gameManager, userId, id);
+    const release = await acquireAccount(gameManager, userId, id, stopSignal);
+    if (!release) return;
     let session;
     let unavailable = null;
     let sessionUsed = false;
     try {
-      session = createAccountSession(gameManager, userId, id, accountSessionOptions);
+      session = createAccountSession(gameManager, userId, id, { ...accountSessionOptions, isStopped });
       const token = tokens.get(id);
       for (const name of names) {
+        if (isStopped()) break;
         if (isRetiredTreasureTask(name)) {
           const reason = '咸王宝库玩法已下线';
           await record(name, { id, name: token?.name || id, status: 'skip', reason });
@@ -267,7 +269,8 @@ export async function executeScheduledTask(task, userId, db, gameManager, { prog
           logs.push(...(outcome.logs || []));
           if (logs.length > 300) logs.splice(0, logs.length - 300);
         } catch (error) {
-          detail = { id, name: token?.name || id, status: 'error', reason: error.message, stage: error.stage || 'preflight', retryEligible: error.retryEligible === true };
+          detail = { id, name: token?.name || id, status: error.runStopped ? 'skip' : 'error', reason: error.message,
+            stage: error.runStopped ? 'not_started' : error.stage || 'preflight', retryEligible: error.retryEligible === true };
           if (detail.stage === 'preflight') unavailable ??= detail;
         }
         const metadata = session.metadata();
@@ -291,7 +294,7 @@ export async function executeScheduledTask(task, userId, db, gameManager, { prog
     const remaining = ids.map(id => ({ id, tasks: names.filter(name => pending(id, name)) })).filter(account => account.tasks.length);
     let cursor = 0;
     const workers = Array.from({ length: Math.min(accountConcurrency, remaining.length) }, async () => {
-      while (cursor < remaining.length) {
+      while (!isStopped() && cursor < remaining.length) {
         const { id, tasks } = remaining[cursor++];
         await runAccount(id, tasks);
       }
@@ -301,8 +304,13 @@ export async function executeScheduledTask(task, userId, db, gameManager, { prog
     if (failed) throw failed.reason;
   };
   if (mode === 'account') await runAccounts(selected);
-  else for (const name of selected) await runAccounts([name]);
-  const list = summarizeScheduledAccounts(task, entries);
+  else for (const name of selected) {
+    if (isStopped()) break;
+    await runAccounts([name]);
+  }
+  const list = isStopped()
+    ? summarizeScheduledAccounts(task, entries, '用户停止本轮，尚未执行', true)
+    : summarizeScheduledAccounts(task, entries);
   return { status: aggregateStatus(list), executionMode: mode, accountConcurrency, results: list, logs, totalLogs: logs.length };
 }
 
@@ -322,7 +330,9 @@ export async function executeSelectedTasks(task, deps, modules) {
     try { return await send(id, ...args); }
     catch (error) {
       const failures = commandErrors[id] ||= [];
-      if (failures.length < 30) failures.push({ name: args[0], status: 'error', reason: error.message });
+      const uncertain = deps.shouldStop.value && error.requestSent !== false && !/服务器错误|server error/i.test(error.message);
+      const status = error.runStopped ? 'skip' : uncertain ? 'unverified' : 'error';
+      if (failures.length < 30) failures.push({ name: args[0], status, reason: error.message });
       throw error;
     }
   };
@@ -332,8 +342,10 @@ export async function executeSelectedTasks(task, deps, modules) {
     const reported = deps.accountOutcomes?.[id];
     if (token && reported) return { id, name: token.name, ...reported, ...(error ? { status: reported.status === 'ok' ? 'partial' : reported.status, reason: `${reported.reason || ''}；${error.message}` } : {}) };
     const failures = commandErrors[id] || [];
-    const status = !token || failures.length || state === 'failed' ? 'error'
-      : state === 'completed' ? 'ok' : error ? 'error' : state === 'skipped' ? 'skip' : 'unverified';
+    const interrupted = failures.find(step => step.status === 'unverified');
+    const blocked = failures.length && failures.every(step => step.status === 'skip');
+    const status = !token ? 'error' : interrupted ? 'unverified' : blocked ? 'skip'
+      : failures.length || state === 'failed' ? 'error' : state === 'completed' ? 'ok' : error ? 'error' : state === 'skipped' ? 'skip' : 'unverified';
     return { id, name: token?.name || id, status,
       reason: status === 'ok' ? undefined : !token ? '账号不存在' : error?.message || failures.map(f => f.reason).join('；') || (status === 'error' ? '任务模块报告失败' : status === 'unverified' ? '未收到本轮明确完成结果' : status === 'skip' ? '任务模块跳过' : undefined),
       ...(failures.length ? { steps: failures } : {}) };
@@ -344,7 +356,12 @@ export async function executeSelectedTasks(task, deps, modules) {
     deps.tokenStatus.value = {};
     deps.accountOutcomes = {};
     commandErrors = {};
-    if (deps.shouldStop.value) { results.push({ task: taskName, status: 'skip', reason: '执行提前停止' }); continue; }
+    if (deps.shouldStop.value) {
+      const reason = '用户停止本轮，尚未执行';
+      const accounts = accountSummary(tokenIds.map(id => ({ id, name: deps.tokens.value.find(t => t.id === id)?.name || id, status: 'skip', stage: 'not_started', reason })));
+      results.push({ task: taskName, status: 'skip', reason, accounts });
+      continue;
+    }
 
     const mapping = TASK_MAP[taskName];
     if (!mapping) {
@@ -379,7 +396,9 @@ export async function executeSelectedTasks(task, deps, modules) {
 
     try {
       // 参数型任务从定时任务 settings 透传配置
-      if (taskName === 'batchFootballBet') {
+      if (['batchOpenBox', 'batchFish', 'batchRecruit', 'batchOpenBoxByPoints'].includes(taskName)) {
+        await fn(true);
+      } else if (taskName === 'batchFootballBet') {
         await fn(settings.footballPick || 3);
       } else if (taskName === 'batchJoinClub') {
         await fn(settings.joinClubId, settings.joinClubReason);
@@ -405,7 +424,7 @@ export async function executeSelectedTasks(task, deps, modules) {
     }
 
     // 任务间延迟
-    if (settings.taskDelay) {
+    if (settings.taskDelay && !deps.shouldStop.value) {
       await new Promise(r => setTimeout(r, settings.taskDelay));
     }
   }

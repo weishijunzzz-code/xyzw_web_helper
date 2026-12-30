@@ -2,7 +2,7 @@
 export const READ_ONLY_COMMANDS = new Set([
   'role_getroleinfo', 'tower_getinfo', 'evotower_getinfo', 'presetteam_getinfo',
   'club_getinfo', 'club_gettargetteam', 'mergebox_getinfo', 'apex_getroleinfo',
-  'apex_getvotelist', 'arena_getareatarget', 'arena_getarearank',
+  'apex_getvotelist', 'arena_getareatarget', 'arena_getarearank', 'activity_get',
 ]);
 export const isReadOnlyCommand = cmd => READ_ONLY_COMMANDS.has(String(cmd).toLowerCase());
 export const gameErrorCode = error => Number(error.serverErrorCode ?? error.message?.match(/^(?:服务器错误|server error)\s*[:：]\s*(\d+)\b/i)?.[1]);
@@ -11,15 +11,30 @@ export const SCHEDULED_COMMAND_INTERVAL_MS = 2000;
 
 const queues = new WeakMap();
 const accountRates = new WeakMap();
-export async function acquireAccount(manager, userId, tokenId) {
+export async function acquireAccount(manager, userId, tokenId, signal) {
+  if (signal?.aborted) return null;
   let accounts = queues.get(manager);
   if (!accounts) { accounts = new Map(); queues.set(manager, accounts); }
   const key = JSON.stringify([userId, tokenId]);
   const previous = accounts.get(key) || Promise.resolve();
   let unlock;
-  const current = new Promise(resolve => { unlock = resolve; });
+  const gate = new Promise(resolve => { unlock = resolve; });
+  const current = previous.then(() => gate);
   accounts.set(key, current);
-  await previous;
+  if (signal) {
+    let abort;
+    const aborted = new Promise(resolve => {
+      abort = resolve;
+      signal.addEventListener('abort', abort, { once: true });
+    });
+    try { await Promise.race([previous, aborted]); }
+    finally { signal.removeEventListener('abort', abort); }
+    if (signal.aborted) {
+      unlock();
+      void current.then(() => { if (accounts.get(key) === current) accounts.delete(key); });
+      return null;
+    }
+  } else await previous;
   let released = false;
   return () => {
     if (released) return;
@@ -32,7 +47,8 @@ export async function acquireAccount(manager, userId, tokenId) {
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const permanent = error => error.permanent === true || /not found|账号不存在|账号已删除|invalid credentials|权限不足/i.test(error.message);
 const readRole = response => response?.role || response?.body?.role || response?.data?.role;
-export function createAccountSession(manager, userId, tokenId, { wait = sleep, now = () => performance.now() } = {}) {
+const stopError = () => Object.assign(new Error('本轮已停止，未发送命令'), { runStopped: true, requestSent: false });
+export function createAccountSession(manager, userId, tokenId, { wait = sleep, now = () => performance.now(), isStopped = () => false } = {}) {
   let ready = false;
   let submitted = false;
   let unacknowledged = false;
@@ -86,8 +102,17 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
     if (rate.nextCommandAt > 0) pacer.sent();
   }
 
-  async function sendCommand(cmd, params, timeout, { beforeRateLimitRetry, validateBeforeSend, retryRateLimitedRead = true } = {}) {
+  async function sendCommand(cmd, params, timeout, { beforeRateLimitRetry, validateBeforeSend, retryRateLimitedRead = true, requireBattleVersion, allowRestore = false } = {}) {
     const readOnly = isReadOnlyCommand(cmd);
+    const checkDispatch = () => {
+      if (isStopped() && !readOnly && !allowRestore) throw stopError();
+      try { validateBeforeSend?.(); }
+      catch (error) {
+        error.requestSent = false;
+        error.preDispatchValidation = true;
+        throw error;
+      }
+    };
     // Apex already owns its read retry budget. The shared cooldown still applies.
     const retries = readOnly ? (retryRateLimitedRead && !/^apex_/i.test(cmd) ? 2 : 0) : beforeRateLimitRetry ? 1 : 0;
     for (let attempt = 0; ; attempt++) {
@@ -95,7 +120,7 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
         if (attempt > 0 && !readOnly) await beforeRateLimitRetry();
         if (!transportPaces) {
           await waitForCommandSlot();
-          validateBeforeSend?.();
+          checkDispatch();
         }
       } catch (error) {
         error.requestSent = false;
@@ -103,7 +128,7 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
         throw error;
       }
       try {
-        return await manager.sendMessageWithPromise(tokenId, cmd, params, timeout, { userId, retry: false, validateBeforeSend });
+        return await manager.sendMessageWithPromise(tokenId, cmd, params, timeout, { userId, retry: false, validateBeforeSend: checkDispatch, requireBattleVersion });
       } catch (error) {
         if (error.requestSent === false && attempt > 0 && !readOnly) error.priorRequestRejected = true;
         if (!transportPaces && /^请求超时/.test(error.message)) requestTimeoutCount++;
@@ -115,6 +140,7 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
   }
 
   const session = {
+    isStopped,
     beginTask({ dailyTask = false } = {}) {
       ready = false; submitted = false; unacknowledged = false; attempts = [];
       daily = dailyTask; initialRole = undefined;
@@ -140,14 +166,18 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
     },
     async ensure() {
       if (ready && manager.getWebSocketStatus(tokenId, userId) === 'connected') return;
+      if (isStopped()) throw stopError();
       const started = now();
       try { await initialize(); }
       finally { connectionMs += now() - started; }
     },
     async send(cmd, params, timeout, options) {
+      const readOnly = isReadOnlyCommand(cmd) || (cmd === 'fight_startpvp' && options?.campSimulation === true);
+      if (isStopped() && !readOnly) throw stopError();
       const fingerprint = JSON.stringify([cmd, params || {}]);
       if (uncertainCommands.has(fingerprint)) throw Object.assign(new Error('上一请求结果未确认，禁止自动重发'), { requestSent: false });
-      if (!ready || manager.getWebSocketStatus(tokenId, userId) !== 'connected') {
+      const connected = manager.getWebSocketStatus(tokenId, userId) === 'connected';
+      if (!connected || (!ready && !(isStopped() && readOnly))) {
         try { await session.ensure(); }
         catch (error) { error.requestSent = false; throw error; }
         if (daily && cmd === 'role_getroleinfo' && initialRole) {
@@ -157,7 +187,6 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
         }
       }
       initialRole = undefined;
-      const readOnly = isReadOnlyCommand(cmd);
       // No nested transport retries; the account session owns retry decisions.
       try {
         const result = await sendCommand(cmd, params, timeout, options);
@@ -166,7 +195,8 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
       }
       catch (error) {
         if (!readOnly && (error.requestSent !== false || error.priorRequestRejected)) submitted = true;
-        if (!isRateLimited(error) && !/服务器错误|server error/i.test(error.message)) {
+        if (!error.preDispatchValidation && !error.runStopped && !isRateLimited(error) &&
+            !error.serverRejected && !Number.isFinite(gameErrorCode(error)) && !/服务器错误|server error/i.test(error.message)) {
           ready = false;
           if (!readOnly && error.requestSent !== false) uncertainCommands.add(fingerprint);
         }
@@ -174,7 +204,9 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
       }
     },
     async sendWithoutReply(cmd, params) {
+      if (isStopped()) throw stopError();
       if (!transportPaces) await waitForCommandSlot();
+      if (isStopped()) throw stopError();
       if (!ready || manager.getWebSocketStatus(tokenId, userId) !== 'connected') throw new Error('账号未就绪，未发送业务命令');
       const readOnly = isReadOnlyCommand(cmd);
       const fingerprint = JSON.stringify([cmd, params || {}]);
@@ -183,7 +215,9 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
         uncertainCommands.add(fingerprint);
       }
       try {
-        const result = await manager.sendMessage(tokenId, cmd, params, { userId, waitForSend: true });
+        const result = await manager.sendMessage(tokenId, cmd, params, {
+          userId, waitForSend: true, validateBeforeSend: () => { if (isStopped()) throw stopError(); },
+        });
         if (!readOnly) { submitted = true; unacknowledged = true; }
         return result;
       } catch (error) {
@@ -192,9 +226,78 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
         throw error;
       }
     },
+    async restoreFormation(teamId) {
+      if (manager.getWebSocketStatus(tokenId, userId) !== 'connected') {
+        if (isStopped()) throw stopError();
+        await session.ensure();
+      }
+      return sendCommand('presetteam_saveteam', { teamId }, 5000, { allowRestore: true });
+    },
+    async restoreCampFormation(teamId, expectedTeamId) {
+      let reconnected = false;
+      async function reconnectForRestore() {
+        if (reconnected) throw new Error('阵容恢复的连接机会已用尽');
+        reconnected = true;
+        await connectSocket(true);
+        manager.setScheduledCommandPacer?.(tokenId, pacer, userId);
+      }
+      const connected = () => manager.getWebSocketStatus(tokenId, userId) === 'connected';
+      const readSlot = async () => {
+        if (!connected()) await reconnectForRestore();
+        let response;
+        try { response = await sendCommand('presetteam_getinfo', {}, 5000); }
+        catch (error) {
+          if (reconnected || error.serverRejected || Number.isFinite(gameErrorCode(error))) throw error;
+          await reconnectForRestore();
+          response = await sendCommand('presetteam_getinfo', {}, 5000);
+        }
+        const slot = Number(response?.presetTeamInfo?.useTeamId);
+        if (!Number.isInteger(slot) || slot < 1) throw new Error('无法确认恢复前后的阵容槽位');
+        return slot;
+      };
+      const slot = await readSlot();
+      if (slot === teamId) return { status: 'ok', reason: '已回读确认原阵容' };
+      if (slot !== expectedTeamId) return { status: 'skip', reason: '当前阵容已另外切换，已保留' };
+
+      const restoreRevision = connectionRevision;
+      let writeError;
+      try {
+        await sendCommand('presetteam_saveteam', { teamId }, 5000, {
+          allowRestore: true,
+          validateBeforeSend() {
+            if (!connected() || restoreRevision !== connectionRevision) throw new Error('还原前连接已变化，未发送');
+          },
+        });
+      } catch (error) { writeError = error; }
+      if (await readSlot() === teamId) return { status: 'ok', reason: '已回读确认原阵容' };
+      throw writeError ?? new Error('游戏回读未确认原阵容');
+    },
+    async prepareBattleVersion() {
+      await session.ensure();
+      if (!manager.getBattleVersion || manager.getBattleVersion(tokenId, userId)) return;
+      const response = await session.send('fight_startlevel', {}, 8000);
+      const version = response?.battleData?.version;
+      if (!version) throw new Error('游戏未返回战斗版本');
+      manager.setBattleVersion(tokenId, version, userId);
+    },
     invalidate() { ready = false; },
     close() { ready = false; manager.disconnect(tokenId, userId); },
   };
+  async function connectSocket(allowStopped = false) {
+    manager.disconnect(tokenId, userId);
+    await manager.connect(tokenId, userId, { commandPacer: pacer });
+    const started = now();
+    let status = manager.getWebSocketStatus(tokenId, userId);
+    while (status !== 'connected') {
+      if (!allowStopped && isStopped()) throw stopError();
+      if (status === 'error' || status === 'disconnected') {
+        throw new Error(status === 'error' ? '账号连接失败' : '账号连接在就绪前已断开');
+      }
+      if (now() - started >= 30000) throw new Error('等待账号连接超时');
+      await wait(500);
+      status = manager.getWebSocketStatus(tokenId, userId);
+    }
+  }
   async function initialize() {
     const remaining = 3 - attempts.length;
     if (remaining <= 0) { const error = new Error('账号本轮连接尝试已用尽'); error.stage = 'preflight'; error.retryEligible = false; throw error; }
@@ -204,22 +307,11 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
       try {
         if (entry.attempt > 1) {
           await wait(entry.attempt === 2 ? 5000 : 15000);
+          if (isStopped()) throw stopError();
           await manager._refreshCredentials?.(tokenId, userId);
         }
-        if (manager.getWebSocketStatus(tokenId, userId) !== 'connected') {
-          manager.disconnect(tokenId, userId);
-          await manager.connect(tokenId, userId, { commandPacer: pacer });
-          const started = now();
-          let status = manager.getWebSocketStatus(tokenId, userId);
-          while (status !== 'connected') {
-            if (status === 'error' || status === 'disconnected') {
-              throw new Error(status === 'error' ? '账号连接失败' : '账号连接在就绪前已断开');
-            }
-            if (now() - started >= 30000) throw new Error('等待账号连接超时');
-            await wait(500);
-            status = manager.getWebSocketStatus(tokenId, userId);
-          }
-        }
+        if (isStopped()) throw stopError();
+        if (manager.getWebSocketStatus(tokenId, userId) !== 'connected') await connectSocket();
         manager.setScheduledCommandPacer?.(tokenId, pacer, userId);
         entry.stage = 'role';
         const response = await sendCommand('role_getroleinfo', {}, 10000);
@@ -246,7 +338,7 @@ export function createAccountSession(manager, userId, tokenId, { wait = sleep, n
         ready = false;
         entry.status = 'error'; entry.reason = error.message;
         manager.disconnect(tokenId, userId);
-        if (isRateLimited(error) || permanent(error) || attempt === remaining - 1 || submitted) {
+        if (error.runStopped || isRateLimited(error) || permanent(error) || attempt === remaining - 1 || submitted) {
           error.stage = 'preflight'; error.retryEligible = !submitted && !permanent(error);
           throw error;
         }

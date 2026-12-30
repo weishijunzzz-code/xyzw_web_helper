@@ -1,4 +1,5 @@
-import { getDailyFreeArenaRemaining, runDailyFreeArena } from "../../src/utils/dailyArena.js";
+import { getDailyFreeArenaRemaining } from "../../src/utils/dailyArena.js";
+import { runCloudDailyArena } from './dailyArena.js';
 import { getDailyTaskStates } from '../../src/utils/dailyTaskState.js';
 import { gameErrorCode, isRateLimited, isReadOnlyCommand, SCHEDULED_COMMAND_INTERVAL_MS } from './accountSessions.js';
 import { aggregateStatus } from './executionResults.js';
@@ -83,15 +84,19 @@ export class DailyTaskRunner {
     return id;
   }
 
-  async executeGameCommand(tokenId, cmd, params = {}, description = "", timeout = 8000, validateRetry) {
+  async executeGameCommand(tokenId, cmd, params = {}, description = "", timeout = 8000, validateRetry, options = {}) {
     try {
       if (description) this.log(`执行: ${description}`);
       this.stepCommands = (this.stepCommands || 0) + 1;
-      const validateBeforeSend = isReadOnlyCommand(cmd) ? undefined : () => this.checkGameDate();
+      const validateBeforeSend = () => {
+        if (!isReadOnlyCommand(cmd)) this.checkGameDate();
+        options.validateBeforeSend?.();
+      };
       validateBeforeSend?.();
       const result = await this.tokenStore.sendMessageWithPromise(tokenId, cmd, params, timeout, {
         validateBeforeSend,
-        beforeRateLimitRetry: async () => {
+        requireBattleVersion: options.requireBattleVersion,
+        beforeRateLimitRetry: options.reconcileArena ? undefined : async () => {
           this.log(`${description || cmd}被服务器限频，等待后核对每日状态`, 'warning');
           if (validateRetry) await validateRetry();
           else await this.readRewardRole(tokenId);
@@ -106,9 +111,15 @@ export class DailyTaskRunner {
         error.dailySkipReason = skipReason;
         throw error;
       }
-      if (description) this.log(`${description} - 失败: ${error.message}`, "error");
+      if (description) this.log(`${description} - 失败: ${error.message}`, options.reconcileArena ? "warning" : "error");
       throw error;
     }
+  }
+
+  async runBossBattle(tokenId, command, params, description) {
+    this.checkGameDate();
+    await this.tokenStore.prepareBattleVersion?.(tokenId);
+    return this.executeGameCommand(tokenId, command, params, description, 12000, undefined, { requireBattleVersion: true });
   }
 
   async switchToFormationIfNeeded(tokenId, targetFormation, formationName) {
@@ -125,14 +136,16 @@ export class DailyTaskRunner {
       this.log(`当前阵容: ${currentFormation}, 目标阵容: ${targetFormation}，开始切换...`);
       this.formation = null;
       this.rememberFormation(await this.executeGameCommand(tokenId, "presetteam_saveteam", { teamId: targetFormation }, `切换到${formationName}${targetFormation}`));
+      this.formationChanged = true;
       this.log(`成功切换到${formationName}${targetFormation}`, "success");
       return true;
     } catch (error) {
-      if (error.dailyReset || isRateLimited(error)) throw error;
+      if (error.dailyReset || error.runStopped || isRateLimited(error)) throw error;
       this.log(`阵容检查失败，尝试强制切换: ${error.message}`, "warning");
       try {
         this.formation = null;
         this.rememberFormation(await this.executeGameCommand(tokenId, "presetteam_saveteam", { teamId: targetFormation }, `强制切换到${formationName}${targetFormation}`));
+        this.formationChanged = true;
         return true;
       } catch (fallbackError) {
         this.log(`强制切换也失败: ${fallbackError.message}`, "error");
@@ -147,6 +160,8 @@ export class DailyTaskRunner {
     this.gameDate = gameDate();
     this.gameDayEndsAt = null;
     this.formation = null;
+    this.formationChanged = false;
+    let arenaOutcome;
     const clock = this.tokenStore.dailyClock || (() => performance.now());
     const workedMs = () => clock() - (this.tokenStore.dailyMetrics?.().connectionMs ?? 0);
     const startedAt = workedMs();
@@ -302,23 +317,26 @@ export class DailyTaskRunner {
         execute: async () => {
           const hour = new Date(Date.now() + 8 * 3600000).getUTCHours();
           if (!settings.ignoreTimeCheck && (hour < 6 || hour >= 22)) {
-            this.log("竞技场未开放，跳过免费战斗", "info");
-            return;
+            return { status: 'skip', reason: '竞技场未开放，跳过免费战斗' };
           }
           if (arenaUsedUp) {
-            this.log("游戏已确认今日竞技场免费次数已用完", "info");
-            return;
+            return { status: 'skip', reason: '游戏已确认今日竞技场免费次数已用完' };
           }
-          const confirmed = await runDailyFreeArena({
-            readRole: async () => {
-              const response = await this.tokenStore.sendGetRoleInfo(tokenId);
-              return response?.role ?? response?.body?.role ?? response?.data?.role;
+          arenaOutcome = await runCloudDailyArena({
+            readRole: () => this.readRewardRole(tokenId),
+            prepare: async () => {
+              await this.switchToFormationIfNeeded(tokenId, settings.arenaFormation, "竞技场阵容");
+              this.checkGameDate();
+              await this.tokenStore.prepareBattleVersion?.(tokenId);
             },
-            command: (...args) => this.executeGameCommand(tokenId, ...args),
-            prepare: () => this.switchToFormationIfNeeded(tokenId, settings.arenaFormation, "竞技场阵容"),
-            pause: ms => new Promise(resolve => setTimeout(resolve, ms)),
+            command: (cmd, params, description, timeout, options) =>
+              this.executeGameCommand(tokenId, cmd, params, description, timeout, undefined, options),
+            revision: this.tokenStore.connectionRevision,
+            stopped: this.tokenStore.isStopped,
+            pause: ms => this.waitForNextCommand(ms),
+            validateDay: () => this.checkGameDate(),
           });
-          if (!confirmed) this.log("服务器未确认竞技场免费次数进展，已停止补打", "error");
+          return arenaOutcome;
         },
       });
     }
@@ -331,7 +349,7 @@ export class DailyTaskRunner {
       if (remainingLegionBoss > 0) {
         taskList.push({ name: "军团BOSS阵容检查", execute: () => this.switchToFormationIfNeeded(tokenId, settings.bossFormation, "BOSS阵容") });
         for (let i = 0; i < remainingLegionBoss; i++) {
-          taskList.push({ name: `军团BOSS ${i + 1}/${remainingLegionBoss}`, execute: () => this.executeGameCommand(tokenId, "fight_startlegionboss", {}, `军团BOSS ${i + 1}`, 12000) });
+          taskList.push({ name: `军团BOSS ${i + 1}/${remainingLegionBoss}`, execute: () => this.runBossBattle(tokenId, "fight_startlegionboss", {}, `军团BOSS ${i + 1}`) });
         }
       }
     }
@@ -339,7 +357,7 @@ export class DailyTaskRunner {
     const todayBossId = getTodayBossId();
     taskList.push({ name: "每日BOSS阵容检查", execute: () => this.switchToFormationIfNeeded(tokenId, settings.bossFormation, "BOSS阵容") });
     for (let i = 0; i < 3; i++) {
-      taskList.push({ name: `每日BOSS ${i + 1}/3`, execute: () => this.executeGameCommand(tokenId, "fight_startboss", { bossId: todayBossId }, `每日BOSS ${i + 1}`, 12000) });
+      taskList.push({ name: `每日BOSS ${i + 1}/3`, execute: () => this.runBossBattle(tokenId, "fight_startboss", { bossId: todayBossId }, `每日BOSS ${i + 1}`) });
     }
 
     // 4. 固定奖励
@@ -428,7 +446,10 @@ export class DailyTaskRunner {
 
     // 阵容还原
     if (originalFormation) {
-      taskList.push({ name: "阵容还原", execute: () => this.switchToFormationIfNeeded(tokenId, originalFormation, "初始阵容") });
+      taskList.push({ name: "阵容还原", execute: async () => {
+        await this.switchToFormationIfNeeded(tokenId, originalFormation, "初始阵容");
+        this.formationChanged = false;
+      } });
     }
 
     taskList.push({ name: "领取通行证奖励", execute: () => this.executeGameCommand(tokenId, "activity_recyclewarorderrewardclaim", { actId: 1 }, "领取通行证奖励") });
@@ -447,6 +468,12 @@ export class DailyTaskRunner {
     let sweepTicketLimit;
     for (let i = 0; i < taskList.length; i++) {
       const task = taskList[i];
+      if (this.tokenStore.isStopped?.()) {
+        steps.push(...taskList.slice(i).map(next => ({
+          name: next.name, status: 'skip', stage: 'not_started', reason: '用户停止本轮，尚未执行',
+        })));
+        break;
+      }
       const skipReason = task.skipReason || (task.freeSweepTicket && sweepTicketLimit);
       if (skipReason) {
         steps.push({ name: task.name, status: 'skip', reason: skipReason });
@@ -470,8 +497,10 @@ export class DailyTaskRunner {
       this.stepErrors = [];
       this.stepCommands = 0;
       try {
-        await measure(task.name, task.execute);
-        steps.push({ name: task.name, status: this.stepErrors.length ? 'error' : this.stepCommands ? 'ok' : 'skip', reason: this.stepErrors.join('；') || (this.stepCommands ? undefined : '无需执行或条件不满足') });
+        const outcome = await measure(task.name, task.execute);
+        steps.push(outcome?.status && task.name === '竞技场免费战斗' ? { name: task.name, ...outcome } :
+          { name: task.name, status: this.stepErrors.length ? 'error' : this.stepCommands ? 'ok' : 'skip',
+            reason: this.stepErrors.join('；') || (this.stepCommands ? undefined : '无需执行或条件不满足') });
         if (this.callbacks?.onProgress) this.callbacks.onProgress(Math.floor(((i + 1) / (totalTasks + Number(runRewards))) * 100));
         await this.waitForNextCommand(this.delaySettings.taskDelay);
       } catch (error) {
@@ -481,7 +510,7 @@ export class DailyTaskRunner {
           this.log(`${task.name} · ${error.dailySkipReason}`);
           continue;
         }
-        steps.push({ name: task.name, status: "error", reason: error.message });
+        steps.push({ name: task.name, status: error.runStopped ? "skip" : "error", reason: error.message });
         this.log(`任务执行失败: ${task.name} - ${error.message}`, "error");
         if (error.dailyReset) {
           interrupted = error;
@@ -495,19 +524,31 @@ export class DailyTaskRunner {
 
     const rewardStartedAt = workedMs();
     if (runRewards) {
-      if (interrupted) steps.push(...(rewardSelection || [DAILY_REWARD_CHECK]).map(name => ({ name, stage: 'not_started', status: interrupted.dailyReset ? 'incomplete' : 'error', attempted: false, reason: `领奖未执行：${interrupted.message}` })));
+      if (this.tokenStore.isStopped?.()) steps.push(...(rewardSelection || [DAILY_REWARD_CHECK]).map(name => ({
+        name, stage: 'not_started', status: 'skip', attempted: false, reason: '用户停止本轮，领奖尚未执行',
+      })));
+      else if (interrupted) steps.push(...(rewardSelection || [DAILY_REWARD_CHECK]).map(name => ({ name, stage: 'not_started', status: interrupted.dailyReset ? 'incomplete' : 'error', attempted: false, reason: `领奖未执行：${interrupted.message}` })));
       else steps.push(...await reconcileDailyRewards({
         ...this.rewardOptions,
         loadConfig: configLoad?.forRewards,
         measure,
         selection: rewardSelection,
+        stopped: this.tokenStore.isStopped,
         checkOnly: customSettings?.retryRewardChecks,
         readRole: options => this.readRewardRole(tokenId, options),
         claim: (item, validateRetry) => this.executeGameCommand(tokenId, item.command, item.params, item.name, 8000, validateRetry),
       }));
     }
 
-    if (runRewards && !interrupted) this.callbacks?.onProgress?.(100);
+    if (this.tokenStore.isStopped?.() && originalFormation && this.formationChanged && this.tokenStore.restoreFormation) {
+      try {
+        await this.tokenStore.restoreFormation(tokenId, originalFormation);
+        steps.push({ name: '停止后还原阵容', status: 'ok' });
+      } catch (error) {
+        steps.push({ name: '停止后还原阵容', status: 'error', reason: error.message });
+      }
+    }
+    if (runRewards && !interrupted && !this.tokenStore.isStopped?.()) this.callbacks?.onProgress?.(100);
     const effectiveSteps = steps.filter(step => step.status !== 'skip');
     const status = aggregateStatus(effectiveSteps);
     this.log(`日常任务结束：${steps.filter(s => s.status === 'ok').length}/${totalTasks} 项成功`, status === 'ok' ? 'success' : 'warning');
@@ -517,6 +558,6 @@ export class DailyTaskRunner {
       configMs: configLoad?.elapsedMs() ?? 0,
       slowSteps: measuredSteps.sort((a, b) => b.durationMs - a.durationMs).filter(step => step.durationMs > 0).slice(0, 3),
     };
-    return { status, steps, timing };
+    return { status, steps, timing, ...(arenaOutcome && { arena: arenaOutcome.arena }) };
   }
 }

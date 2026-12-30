@@ -33,7 +33,11 @@ export function createServerDeps(gameManager, db, userId, options = {}) {
   const selectedTokens = { value: selectedIds };
   const tokens = { value: allTokens };
   const isRunning = { value: false };
-  const shouldStop = { value: false };
+  let localStop = false;
+  const shouldStop = {
+    get value() { return localStop || session?.isStopped?.() === true; },
+    set value(value) { localStop = value; },
+  };
   const currentRunningTokenId = { value: null };
   const tokenStatus = { value: {} };
 
@@ -105,6 +109,17 @@ export function createServerDeps(gameManager, db, userId, options = {}) {
     readInitialDailyRole: session?.readInitialDailyRole,
     deferDailyCommand: session?.deferDailyCommand,
     connectionRevision: session?.connectionRevision,
+    isStopped: session?.isStopped,
+    async prepareBattleVersion(tokenId) {
+      if (session) return session.prepareBattleVersion();
+      if (!gameManager.getBattleVersion || gameManager.getBattleVersion(tokenId, userId)) return;
+      const response = await tokenStore.sendMessageWithPromise(tokenId, 'fight_startlevel', {}, 8000);
+      const version = response?.battleData?.version;
+      if (!version) throw new Error('游戏未返回战斗版本');
+      gameManager.setBattleVersion(tokenId, version, userId);
+    },
+    restoreCampFormation: session ? (_id, teamId, expectedTeamId) => session.restoreCampFormation(teamId, expectedTeamId) : undefined,
+    restoreFormation: session ? (_id, teamId) => session.restoreFormation(teamId) : undefined,
     dailyClock: session?.dailyClock,
     dailyMetrics: session?.dailyMetrics,
 

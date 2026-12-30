@@ -5,6 +5,32 @@
 
 import { FISH_TARGET, ARENA_TARGET } from "./constants.js";
 import { getDailyFreeArenaRemaining } from "../../../src/utils/dailyArena.js";
+import { pickArenaTargetId as pickBatchArenaTarget } from "../../../src/utils/batch/connectionManager.js";
+import { runAccountBatch } from "../../../src/utils/batch/runAccountBatch.js";
+import { claimFishingPoints, readItemStock as readInventory, readTaskRole as readTopUpRole, taskCommandError as topUpError, waitForTask as wait } from "./taskState.js";
+
+async function readMonthlyCount(send, type) {
+  const result = await send('activity_get', {}, 10000);
+  const activity = result?.activity ?? result?.body?.activity ?? result?.data?.activity ?? result;
+  if (!activity?.myMonthInfo && !activity?.myArenaInfo) throw new Error('游戏未返回可确认的月度进度');
+  const count = Number((type === 'fish' ? activity.myMonthInfo?.[2]?.num : activity.myArenaInfo?.num) ?? 0);
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('月度进度无效');
+  return count;
+}
+
+function topUpOutcome(label, initial, current, target, steps, detail) {
+  const issues = steps.filter(step => step.status === 'error' || step.status === 'unverified');
+  const confirmed = current >= target;
+  const uncertain = issues.some(step => step.status === 'unverified');
+  let status = confirmed ? 'ok' : 'incomplete';
+  if (issues.length) {
+    if (confirmed || (current > initial && !uncertain)) status = 'partial';
+    else status = uncertain ? 'unverified' : 'error';
+  }
+  const reason = [`月度${label}进度 ${current}/${target}`, detail, ...issues.map(step => `${step.name}：${step.reason}`)]
+    .filter(Boolean).join('；');
+  return { status, reason, steps };
+}
 
 async function readArenaAttempts(tokenStore, tokenId) {
   const response = await tokenStore.sendGetRoleInfo(tokenId);
@@ -58,11 +84,8 @@ export function createTasksArena(deps) {
     batchSettings,
     tokenStore,
     addLog,
-    message,
     currentRunningTokenId,
     currentSettings,
-    pickArenaTargetId,
-    getTodayStartSec,
     isTodayAvailable,
     calculateMonthProgress,
     delayConfig,
@@ -84,7 +107,7 @@ export function createTasksArena(deps) {
         const arena = { planned: null, confirmed: 0 };
         const outcome = { status: 'unverified', reason: '竞技场未确认', arena };
         const readAttempts = () => readArenaAttempts(tokenStore, tokenId);
-        const send = (command, params = {}, timeout) => tokenStore.sendMessageWithPromise(tokenId, command, params, timeout);
+        const send = (command, params = {}, timeout, options) => tokenStore.sendMessageWithPromise(tokenId, command, params, timeout, options);
         let originalFormation;
         let switched = false;
         try {
@@ -107,6 +130,8 @@ export function createTasksArena(deps) {
             await send('presetteam_saveteam', { teamId: targetFormation }, 5000);
             switched = true;
           }
+          await tokenStore.prepareBattleVersion?.(tokenId);
+          let revision = tokenStore.connectionRevision?.();
           await send('arena_startarea');
 
           while (arena.confirmed < arena.planned) {
@@ -115,16 +140,29 @@ export function createTasksArena(deps) {
               outcome.reason = shouldStop.value ? '竞技场已停止' : '剩余免费次数或门票不足';
               return;
             }
-            const targetId = pickArenaTargetId(await send('arena_getareatarget'));
+            if (tokenStore.connectionRevision && tokenStore.connectionRevision() !== revision) {
+              await tokenStore.prepareBattleVersion?.(tokenId);
+              revision = tokenStore.connectionRevision();
+              await send('arena_startarea');
+            }
+            const targetId = pickBatchArenaTarget(await send('arena_getareatarget'));
             if (!targetId) {
               outcome.status = 'incomplete';
               outcome.reason = '未找到可用的竞技场对手';
               return;
             }
             let fightError;
-            try { await send('fight_startareaarena', { targetId }); }
-            catch (error) { fightError = error; }
-            if (fightError && /服务器错误|server error/i.test(fightError.message)) throw fightError;
+            try {
+              await send('fight_startareaarena', { targetId }, 10000, {
+                requireBattleVersion: true,
+                validateBeforeSend() {
+                  if (tokenStore.connectionRevision && tokenStore.connectionRevision() !== revision) {
+                    throw Object.assign(new Error('取到对手后连接已变更，未提交战斗'), { requestSent: false });
+                  }
+                },
+              });
+            } catch (error) { fightError = error; }
+            if (fightError && topUpError('提交竞技场战斗', fightError).status !== 'unverified') throw fightError;
 
             const { latest, reason } = await verifyArenaFight(attempts, readAttempts, delayConfig.battle);
             if (!latest) {
@@ -137,11 +175,14 @@ export function createTasksArena(deps) {
           outcome.status = 'ok';
           outcome.reason = `游戏已确认 ${arena.confirmed} 场竞技场战斗`;
         } catch (error) {
-          outcome.status = arena.confirmed ? 'partial' : 'error';
+          outcome.status = arena.confirmed ? 'partial' : error.runStopped ? 'skip' : 'error';
           outcome.reason = error.message;
         } finally {
           if (switched) {
-            try { await send('presetteam_saveteam', { teamId: originalFormation }, 5000); }
+            try {
+              if (shouldStop.value && tokenStore.restoreFormation) await tokenStore.restoreFormation(tokenId, originalFormation);
+              else await send('presetteam_saveteam', { teamId: originalFormation }, 5000);
+            }
             catch (error) {
               if (outcome.status === 'ok') outcome.status = 'partial';
               outcome.reason += `；还原阵容失败：${error.message}`;
@@ -161,699 +202,177 @@ export function createTasksArena(deps) {
     }
   };
 
-  /**
-   * 批量钓鱼补齐
-   */
-  const batchTopUpFish = async () => {
-    if (selectedTokens.value.length === 0) return;
-    isRunning.value = true;
-    shouldStop.value = false;
 
-    selectedTokens.value.forEach((id) => {
-      tokenStatus.value[id] = "waiting";
+  const runTopUp = (name, operation) => {
+    deps.accountOutcomes ||= {};
+    return runAccountBatch(deps, name, async context => {
+      try { return await operation(context); }
+      finally {
+        tokenStore.closeWebSocketConnection(context.tokenId);
+        releaseConnectionSlot();
+      }
     });
+  };
 
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
-      tokenStatus.value[tokenId] = "running";
-      const token = tokens.value.find((t) => t.id === tokenId);
-      try {
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== 开始钓鱼补齐: ${token.name} ===`,
-          type: "info",
-        });
-        await ensureConnection(tokenId);
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 获取月度任务进度...`,
-          type: "info",
-        });
-        const result = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "activity_get",
-          {},
-          10000,
-        );
-        const act = result?.activity || result?.body?.activity || result;
+  const batchTopUpFish = () => runTopUp('钓鱼补齐', async ({ tokenId, send, stopped }) => {
+    const target = Math.ceil(calculateMonthProgress() * FISH_TARGET);
+    const initial = await readMonthlyCount(send, 'fish');
+    if (initial >= target) return { status: 'ok', reason: `月度钓鱼进度 ${initial}/${target}，已达标` };
 
-        if (!act) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 获取月度任务进度失败`,
-            type: "error",
-          });
-          tokenStatus.value[tokenId] = "failed";
-          return;
+    let current = initial;
+    const steps = [];
+    const role = await readTopUpRole(tokenStore, tokenId);
+    const lastFree = Number(role.statisticsTime?.['artifact:normal:lottery:time'] || 0);
+    const lottery = (count, timeout) => send('artifact_lottery', { lotteryNumber: count, newFree: true, type: 1 }, timeout);
+    let wrote = false;
+    let uncertain = false;
+    let shortage = '';
+
+    if (isTodayAvailable(lastFree)) {
+      for (let left = Math.min(3, target - initial); left > 0 && !stopped(); left--) {
+        try {
+          wrote = true;
+          await lottery(1, 8000);
+          await wait(delayConfig.action);
+        } catch (error) {
+          const step = topUpError('免费钓鱼', error);
+          steps.push(step);
+          uncertain = step.status === 'unverified';
+          break;
         }
-        const myMonthInfo = act.myMonthInfo || {};
-        const fishNum = Number(myMonthInfo?.["2"]?.num || 0);
-
-        const monthProgress = calculateMonthProgress();
-        const now = new Date();
-        const daysInMonth = new Date(
-          now.getFullYear(),
-          now.getMonth() + 1,
-          0,
-        ).getDate();
-        const dayOfMonth = now.getDate();
-        const remainingDays = Math.max(0, daysInMonth - dayOfMonth);
-        const shouldBe =
-          remainingDays === 0
-            ? FISH_TARGET
-            : Math.min(FISH_TARGET, Math.ceil(monthProgress * FISH_TARGET));
-        const need = Math.max(0, shouldBe - fishNum);
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 当前进度: ${fishNum}/${FISH_TARGET}，需要补齐: ${need}次`,
-          type: "info",
-        });
-        if (need <= 0) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `当前进度已达标，无需补齐`,
-            type: "success",
-          });
-          tokenStatus.value[tokenId] = "completed";
-          return;
+      }
+      if (wrote) current = await readMonthlyCount(send, 'fish');
+    }
+    if (!stopped() && !uncertain && current < target) {
+      const rods = readInventory(wrote ? await readTopUpRole(tokenStore, tokenId) : role, 1011);
+      let remaining = Math.min(target - current, rods);
+      if (remaining < target - current) shortage = '普通鱼竿不足';
+      let rodsUsed = 0;
+      while (remaining > 0 && !stopped()) {
+        const count = Math.min(10, remaining);
+        try {
+          wrote = true;
+          await lottery(count, 12000);
+          remaining -= count;
+          rodsUsed += count;
+          if (remaining && !stopped()) await wait(delayConfig.battle);
+        } catch (error) {
+          steps.push(topUpError('使用普通鱼竿钓鱼', error));
+          break;
         }
+        if (remaining && rodsUsed % 50 === 0 && !stopped()) {
+          const stock = readInventory(await readTopUpRole(tokenStore, tokenId), 1011);
+          if (stock < remaining) shortage = '普通鱼竿不足';
+          remaining = Math.min(remaining, stock);
+        }
+      }
+      if (wrote) current = await readMonthlyCount(send, 'fish');
+    }
 
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 开始执行钓鱼补齐...`,
-          type: "info",
-        });
+    if (wrote && !stopped()) {
+      steps.push(...await claimFishingPoints({ readRole: () => readTopUpRole(tokenStore, tokenId), send, stopped }));
+    }
+    return topUpOutcome('钓鱼', initial, current, target, steps, stopped() ? '用户停止本轮' : shortage);
+  });
 
-        let role = tokenStore.gameData?.roleInfo?.role;
-        if (!role) {
+  const batchTopUpArena = () => runTopUp('竞技场补齐', async ({ tokenId, send, stopped }) => {
+    const hour = new Date(Date.now() + 8 * 3600000).getUTCHours();
+    if (hour < 6 || hour >= 22) return { status: 'skip', reason: '竞技场未开放（北京时间 06:00–22:00）' };
+    const target = Math.ceil(calculateMonthProgress() * ARENA_TARGET);
+    const initial = await readMonthlyCount(send, 'arena');
+    if (initial >= target) return { status: 'ok', reason: `月度竞技场进度 ${initial}/${target}，已达标` };
+
+    let current = initial;
+    let tickets = readInventory(await readTopUpRole(tokenStore, tokenId), 1007);
+    if (!tickets) return topUpOutcome('竞技场', initial, current, target, [], '没有咸神门票');
+
+    const settings = (await loadSettings?.(tokenId)) || currentSettings.value;
+    const desiredFormation = Number(settings?.arenaFormation ?? 1);
+    const steps = [];
+    let originalFormation;
+    let switched = false;
+    let remainingAttempts = 100;
+    let stoppedReason = '';
+
+    try {
+      const info = await send('presetteam_getinfo', {}, 5000);
+      originalFormation = Number(info?.presetTeamInfo?.useTeamId);
+      if (!Number.isInteger(originalFormation) || originalFormation < 1) throw new Error('无法确认原竞技场阵容');
+      if (originalFormation !== desiredFormation) {
+        await send('presetteam_saveteam', { teamId: desiredFormation }, 5000);
+        switched = true;
+      }
+      await tokenStore.prepareBattleVersion?.(tokenId);
+      let revision = tokenStore.connectionRevision?.();
+      await send('arena_startarea', {}, 6000);
+
+      while (current < target && tickets && remainingAttempts && !stopped()) {
+        const plan = Math.min(Math.ceil(Math.min(target - current, tickets) / 2), remainingAttempts);
+        const before = current;
+        let submitted = false;
+        let halted = false;
+        for (let fight = 0; fight < plan && !stopped(); fight++) {
           try {
-            const roleInfo = await tokenStore.sendGetRoleInfo(tokenId);
-            role = roleInfo?.role;
-          } catch {}
-        }
-        let freeUsed = 0;
-        const lastFreeTime = Number(
-          role?.statisticsTime?.["artifact:normal:lottery:time"] || 0,
-        );
-        if (isTodayAvailable(lastFreeTime)) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 检测到今日免费钓鱼次数，开始消耗 3 次`,
-            type: "info",
-          });
-          for (let i = 0; i < 3 && need > freeUsed && !shouldStop.value; i++) {
-            try {
-              await tokenStore.sendMessageWithPromise(
-                tokenId,
-                "artifact_lottery",
-                { lotteryNumber: 1, newFree: true, type: 1 },
-                8000,
-              );
-              freeUsed++;
-              await new Promise((r) => setTimeout(r, delayConfig.action));
-            } catch (e) {
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 免费钓鱼失败: ${e.message}`,
-                type: "error",
-              });
+            if (tokenStore.connectionRevision && tokenStore.connectionRevision() !== revision) {
+              await tokenStore.prepareBattleVersion?.(tokenId);
+              revision = tokenStore.connectionRevision();
+              await send('arena_startarea', {}, 6000);
+            }
+            const targetId = pickBatchArenaTarget(await send('arena_getareatarget', {}, 8000));
+            if (!targetId) {
+              stoppedReason = '未找到可用的竞技场对手';
+              halted = true;
               break;
             }
-          }
-        }
-
-        const updatedResult = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "activity_get",
-          {},
-          10000,
-        );
-        const updatedAct =
-          updatedResult?.activity ||
-          updatedResult?.body?.activity ||
-          updatedResult;
-        const updatedMyMonthInfo = updatedAct.myMonthInfo || {};
-        const updatedFishNum = Number(updatedMyMonthInfo?.["2"]?.num || 0);
-        let remaining = Math.max(0, shouldBe - updatedFishNum);
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 免费次数后进度: ${updatedFishNum}/${FISH_TARGET}，还需补齐: ${remaining}次`,
-          type: "info",
-        });
-        if (remaining <= 0) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `已通过免费次数完成目标`,
-            type: "success",
-          });
-          tokenStatus.value[tokenId] = "completed";
-          return;
-        }
-
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 开始付费钓鱼补齐: 共需 ${remaining} 次（每次最多10）`,
-          type: "info",
-        });
-
-        // 检查普通鱼竿 (ID: 1011)
-        const rodCount = role?.items?.[1011]?.quantity || 0;
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 当前普通鱼竿: ${rodCount}`,
-          type: "info",
-        });
-
-        if (rodCount < remaining) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 普通鱼竿不足 (${rodCount} < ${remaining})，将仅使用现有鱼竿`,
-            type: "warning",
-          });
-          remaining = rodCount;
-        }
-
-        while (remaining > 0 && !shouldStop.value) {
-          const batch = Math.min(10, remaining);
-          try {
-            await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "artifact_lottery",
-              { lotteryNumber: batch, newFree: true, type: 1 },
-              12000,
-            );
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 完成 ${batch} 次付费钓鱼`,
-              type: "info",
-            });
-            remaining -= batch;
-            
-            // 每钓鱼5轮（50次）后，重新获取角色信息，校验鱼竿数量
-            if (remaining > 0 && batch >= 10 && remaining % 50 === 0) {
-                 try {
-                     const roleRes = await tokenStore.sendMessageWithPromise(
-                         tokenId,
-                         "role_getroleinfo",
-                         {},
-                         5000,
-                     );
-                     const currentRole = roleRes?.role || roleRes?.data?.role;
-                     if (currentRole) {
-                         const currentRodCount = currentRole.items?.[1011]?.quantity || 0;
-                         if (currentRodCount < remaining) {
-                             addLog({
-                                 time: new Date().toLocaleTimeString(),
-                                 message: `${token.name} 同步后发现鱼竿不足 (${currentRodCount} < ${remaining})，调整目标`,
-                                 type: "warning",
-                             });
-                             remaining = currentRodCount;
-                         }
-                     }
-                 } catch (e) {
-                     // ignore
-                 }
+            remainingAttempts--;
+            try {
+              await tokenStore.sendMessageWithPromise(tokenId, 'fight_startareaarena', { targetId }, 15000, {
+                requireBattleVersion: true,
+                validateBeforeSend() {
+                  if (tokenStore.connectionRevision && tokenStore.connectionRevision() !== revision) {
+                    throw Object.assign(new Error('取到对手后连接已变更，未提交战斗'), { requestSent: false });
+                  }
+                },
+              });
+              submitted = true;
+            } catch (error) {
+              submitted ||= error.requestSent !== false;
+              steps.push(topUpError('提交竞技场战斗', error));
+              halted = true;
+              break;
             }
-
-            await new Promise((r) => setTimeout(r, delayConfig.battle));
-          } catch (e) {
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 付费钓鱼失败: ${e.message}`,
-              type: "error",
-            });
+            if (!stopped()) await wait(delayConfig.refresh);
+          } catch (error) {
+            steps.push(topUpError('准备或获取竞技场对手', error));
+            halted = true;
             break;
           }
         }
-
-        const finalResult = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "activity_get",
-          {},
-          10000,
-        );
-        const finalAct =
-          finalResult?.activity || finalResult?.body?.activity || finalResult;
-        const finalMyMonthInfo = finalAct.myMonthInfo || {};
-        const finalFishNum = Number(finalMyMonthInfo?.["2"]?.num || 0);
-        if (finalFishNum >= shouldBe || finalFishNum >= FISH_TARGET) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 钓鱼补齐完成，最终进度: ${finalFishNum}/${FISH_TARGET}`,
-            type: "success",
-          });
-        } else {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 钓鱼补齐已停止，未达到目标，最终进度: ${finalFishNum}/${FISH_TARGET}`,
-            type: "warning",
-          });
+        if (submitted) {
+          current = await readMonthlyCount(send, 'arena');
+          if (current <= before && !stopped()) current = await readMonthlyCount(send, 'arena');
         }
-        
-        // 自动领取鱼竿累计奖励
-        try {
-           const roleRes = await tokenStore.sendMessageWithPromise(
-             tokenId,
-             "role_getroleinfo",
-             {},
-             5000,
-           );
-           const currentRole = roleRes?.role || roleRes?.data?.role;
-           if (currentRole) {
-              const points = currentRole.statistics?.["artifact:point"] || 0;
-              const exchangeCount = Math.floor(points / 20);
-              
-              if (exchangeCount > 0) {
-                 addLog({
-                    time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 检测到鱼竿累计使用 ${points}，开始领取 ${exchangeCount} 次累计奖励`,
-                    type: "info",
-                 });
-                 
-                 for (let k = 0; k < exchangeCount && !shouldStop.value; k++) {
-                    try {
-                       await tokenStore.sendMessageWithPromise(
-                         tokenId,
-                         "artifact_exchange",
-                         {},
-                         3000
-                       );
-                       await new Promise((r) => setTimeout(r, 500)); 
-                    } catch (err) {
-                       addLog({
-                          time: new Date().toLocaleTimeString(),
-                          message: `${token.name} 领取累计奖励失败 (第${k+1}次): ${err.message}`,
-                          type: "warning",
-                       });
-                       break;
-                    }
-                 }
-                 addLog({
-                    time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 累计奖励领取结束`,
-                    type: "success",
-                 });
-              }
-           }
-        } catch (e) {
-           addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 检查累计奖励失败: ${e.message}`,
-              type: "warning",
-           });
+        if (halted || stopped() || current >= target) break;
+        if (current <= before) {
+          stoppedReason = '回读未确认月度竞技场进度增长';
+          break;
         }
-
-        tokenStatus.value[tokenId] = "completed";
-      } catch (error) {
-        console.error(error);
-        tokenStatus.value[tokenId] = "failed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 钓鱼补齐失败: ${error.message}`,
-          type: "error",
-        });
-      } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
-          type: "info",
-        });
+        tickets = readInventory(await readTopUpRole(tokenStore, tokenId), 1007);
       }
-    });
-
-    await Promise.all(taskPromises);
-    isRunning.value = false;
-    currentRunningTokenId.value = null;
-    message.success("批量钓鱼补齐结束");
-  };
-
-  /**
-   * 批量竞技场补齐
-   */
-  const batchTopUpArena = async () => {
-    if (selectedTokens.value.length === 0) return;
-    isRunning.value = true;
-    shouldStop.value = false;
-
-    selectedTokens.value.forEach((id) => {
-      tokenStatus.value[id] = "waiting";
-    });
-
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
-      tokenStatus.value[tokenId] = "running";
-      
-      // 加载该Token的独立配置，如果未找到则回退到currentSettings
-      const tokenSettings = (await loadSettings?.(tokenId)) || currentSettings;
-      const token = tokens.value.find((t) => t.id === tokenId);
-
-      try {
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== 开始竞技场补齐: ${token.name} ===`,
-          type: "info",
-        });
-        await ensureConnection(tokenId);
-
-        const teamInfo = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "presetteam_getinfo",
-          {},
-          5000,
-        );
-        if (!teamInfo || !teamInfo.presetTeamInfo) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `阵容信息异常: ${JSON.stringify(teamInfo)}`,
-            type: "warning",
-          });
-        }
-
-        const currentFormation = teamInfo?.presetTeamInfo?.useTeamId;
-        let Isswitching = false;
-        if (currentFormation === tokenSettings.arenaFormation) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `当前已是阵容${tokenSettings.arenaFormation}，无需切换`,
-            type: "info",
-          });
-        } else {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "presetteam_saveteam",
-            { teamId: tokenSettings.arenaFormation },
-            5000,
-          );
-          Isswitching = true;
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `成功切换到阵容${tokenSettings.arenaFormation}`,
-            type: "info",
-          });
-        }
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 获取月度任务进度...`,
-          type: "info",
-        });
-        const result = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "activity_get",
-          {},
-          10000,
-        );
-        const act = result?.activity || result?.body?.activity || result;
-
-        if (!act) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 获取月度任务进度失败`,
-            type: "error",
-          });
-          tokenStatus.value[tokenId] = "failed";
-          return;
-        }
-        const myArenaInfo = act.myArenaInfo || {};
-        const arenaNum = Number(myArenaInfo?.num || 0);
-
-        const monthProgress = calculateMonthProgress();
-        const now = new Date();
-        const daysInMonth = new Date(
-          now.getFullYear(),
-          now.getMonth() + 1,
-          0,
-        ).getDate();
-        const dayOfMonth = now.getDate();
-        const remainingDays = Math.max(0, daysInMonth - dayOfMonth);
-        const shouldBe =
-          remainingDays === 0
-            ? ARENA_TARGET
-            : Math.min(ARENA_TARGET, Math.ceil(monthProgress * ARENA_TARGET));
-        const need = Math.max(0, shouldBe - arenaNum);
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 当前进度: ${arenaNum}/${ARENA_TARGET}，需要补齐: ${need}次`,
-          type: "info",
-        });
-        if (need <= 0) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 当前进度已达标，无需补齐`,
-            type: "success",
-          });
-          tokenStatus.value[tokenId] = "completed";
-          return;
-        }
-
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 开始执行竞技场补齐...`,
-          type: "info",
-        });
-
-        // 检查咸神门票 (ID: 1007)
-        let role = tokenStore.gameData?.roleInfo?.role;
-        if (!role) {
-          try {
-            const roleInfo = await tokenStore.sendGetRoleInfo(tokenId);
-            role = roleInfo?.role;
-          } catch {}
-        }
-        const ticketCount = role?.items?.[1007]?.quantity || 0;
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 当前咸神门票: ${ticketCount}`,
-          type: "info",
-        });
-
-        if (ticketCount < need) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 咸神门票不足 (${ticketCount} < ${need})，将仅使用现有门票`,
-            type: "warning",
-          });
-        }
-
-        let ticketsLeft = ticketCount;
-        let remaining = Math.min(need, ticketsLeft);
-
-        if (remaining <= 0) {
-           addLog({
-             time: new Date().toLocaleTimeString(),
-             message: `${token.name} 没有可用的咸神门票`,
-             type: "warning",
-           });
-           tokenStatus.value[tokenId] = "completed";
-           return;
-        }
-
+      if (!stoppedReason && !tickets) stoppedReason = '咸神门票不足';
+      if (!stoppedReason && !remainingAttempts) stoppedReason = '达到单轮战斗上限';
+    } catch (error) {
+      steps.push(topUpError('竞技场补齐', error));
+    } finally {
+      if (switched) {
         try {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "arena_startarea",
-            {},
-            6000,
-          );
-        } catch (error) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 开始竞技场失败: ${error.message}`,
-            type: "warning",
-          });
-        }
-
-        let safetyCounter = 0;
-        const safetyMaxFights = 100;
-        let round = 1;
-        while (
-          remaining > 0 &&
-          ticketsLeft > 0 &&
-          safetyCounter < safetyMaxFights &&
-          !shouldStop.value
-        ) {
-          const planFights = Math.min(Math.ceil(remaining / 2), ticketsLeft);
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 第${round}轮：计划战斗 ${planFights} 场 (剩余门票: ${ticketsLeft})`,
-            type: "info",
-          });
-
-          let actualFights = 0;
-          for (
-            let i = 0;
-            i < planFights &&
-            safetyCounter < safetyMaxFights &&
-            !shouldStop.value;
-            i++
-          ) {
-            let targets;
-            try {
-              targets = await tokenStore.sendMessageWithPromise(
-                tokenId,
-                "arena_getareatarget",
-                {},
-                8000,
-              );
-            } catch (err) {
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 获取竞技场目标失败：${err.message}`,
-                type: "error",
-              });
-              break;
-            }
-
-            const targetId = pickArenaTargetId(targets);
-            if (!targetId) {
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 未找到可用的竞技场目标`,
-                type: "warning",
-              });
-              break;
-            }
-
-            try {
-              await tokenStore.sendMessageWithPromise(
-                tokenId,
-                "fight_startareaarena",
-                { targetId },
-                15000,
-              );
-              actualFights++;
-              ticketsLeft--;
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 竞技场战斗 ${i + 1}/${planFights} 完成`,
-                type: "info",
-              });
-            } catch (e) {
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 竞技场对决失败：${e.message}`,
-                type: "error",
-              });
-            }
-
-            safetyCounter++;
-            await new Promise((r) => setTimeout(r, delayConfig.refresh));
-          }
-
-          const updatedResult = await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "activity_get",
-            {},
-            10000,
-          );
-          const updatedAct =
-            updatedResult?.activity ||
-            updatedResult?.body?.activity ||
-            updatedResult;
-          const updatedMyArenaInfo = updatedAct.myArenaInfo || {};
-          const updatedArenaNum = Number(updatedMyArenaInfo?.num || 0);
-          
-          // Re-calculate remaining needed for target, but don't exceed ticketsLeft
-          const neededForTarget = Math.max(0, shouldBe - updatedArenaNum);
-          
-          // 每轮战斗后重新获取角色信息以更新门票数量
-          try {
-             const roleRes = await tokenStore.sendMessageWithPromise(
-               tokenId,
-               "role_getroleinfo",
-               {},
-               5000,
-             );
-             const currentRole = roleRes?.role || roleRes?.data?.role;
-             if (currentRole) {
-                 const newTickets = currentRole.items?.[1007]?.quantity || 0;
-                 if (newTickets !== ticketsLeft) {
-                    addLog({
-                        time: new Date().toLocaleTimeString(),
-                        message: `${token.name} 同步最新门票数量: ${newTickets} (原记录: ${ticketsLeft})`,
-                        type: "info",
-                    });
-                    ticketsLeft = newTickets;
-                 }
-             }
-          } catch (e) {
-              // ignore error, use local calculation
-          }
-
-          remaining = Math.min(neededForTarget, ticketsLeft);
-
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 第${round}轮后进度: ${updatedArenaNum}/${ARENA_TARGET}，还需补齐: ${remaining}次`,
-            type: "info",
-          });
-
-          round++;
-        }
-
-        const finalResult = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "activity_get",
-          {},
-          10000,
-        );
-        const finalAct =
-          finalResult?.activity || finalResult?.body?.activity || finalResult;
-        const finalMyArenaInfo = finalAct.myArenaInfo || {};
-        const finalArenaNum = Number(finalMyArenaInfo?.num || 0);
-        if (finalArenaNum >= shouldBe || finalArenaNum >= ARENA_TARGET) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 竞技场补齐完成，最终进度: ${finalArenaNum}/${ARENA_TARGET}`,
-            type: "success",
-          });
-        } else if (safetyCounter >= safetyMaxFights) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `达到安全上限，竞技场补齐已停止，最终进度: ${finalArenaNum}/${ARENA_TARGET}`,
-            type: "warning",
-          });
-        } else {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 竞技场补齐已停止，未达到目标，最终进度: ${finalArenaNum}/${ARENA_TARGET}`,
-            type: "warning",
-          });
-        }
-        if (Isswitching) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "presetteam_saveteam",
-            { teamId: currentFormation },
-            5000,
-          );
-        }
-        tokenStatus.value[tokenId] = "completed";
-      } catch (error) {
-        console.error(error);
-        tokenStatus.value[tokenId] = "failed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 竞技场补齐失败: ${error.message}`,
-          type: "error",
-        });
-      } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
-          type: "info",
-        });
+          if (stopped() && tokenStore.restoreFormation) await tokenStore.restoreFormation(tokenId, originalFormation);
+          else await send('presetteam_saveteam', { teamId: originalFormation }, 5000);
+        } catch (error) { steps.push(topUpError('还原竞技场阵容', error)); }
       }
-    });
-
-    await Promise.all(taskPromises);
-    isRunning.value = false;
-    currentRunningTokenId.value = null;
-    message.success("批量竞技场补齐结束");
-  };
+    }
+    return topUpOutcome('竞技场', initial, current, target, steps, stopped() ? '用户停止本轮' : stoppedReason);
+  });
 
   return {
     batcharenafight,

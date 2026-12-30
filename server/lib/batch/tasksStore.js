@@ -3,6 +3,7 @@ import { compareBlackMarketPurchaseLists, toStorePurchaseItemList } from "../../
 import { blackMarketGoodsOptions, warguessStoreGoodsOptions } from "../../../src/utils/batch/constants.js";
 import { runAccountBatch } from "../../../src/utils/batch/runAccountBatch.js";
 import { runShopPurchases } from "./shopPurchases.js";
+import { taskCommandError } from "./taskState.js";
 /**
  * 商店类任务
  * 包含: legion_storebuygoods, legionStoreBuySkinCoins, store_purchase, collection_claimfreereward,
@@ -423,106 +424,86 @@ export function createTasksStore(deps) {
   // PK房间预约
   const batchPkRoomAppoint = () => runAccountBatch(deps, "赛事预约", appointPkRoom);
 
-  // 黑市购买清单（仅黑市周执行，goodsIndex 清单可在每号设置 blackMarketPurchaseList 配置）
-  const blackMarketPurchaseList = async () => {
-    await runBatch("黑市购买清单", async (tokenId, token) => {
-      if (getActivityWeek() !== "blackMarket") {
-        addLog({ time: new Date().toLocaleTimeString(), message: `${token.name} 当前非黑市周，跳过`, type: "warning" });
-        return;
+
+  const runStoreAccount = (name, operation) => {
+    deps.accountOutcomes ||= {};
+    return runAccountBatch(deps, name, async context => {
+      try { return await operation(context); }
+      finally {
+        tokenStore.closeWebSocketConnection(context.tokenId);
+        releaseConnectionSlot();
       }
-      let list = [];
-      if (loadSettings) {
-        const s = await loadSettings(tokenId);
-        if (Array.isArray(s?.blackMarketPurchaseList)) list = s.blackMarketPurchaseList;
-      }
-      if (list.length === 0) {
-        addLog({ time: new Date().toLocaleTimeString(), message: `${token.name} 未配置黑市购买清单，跳过`, type: "warning" });
-        return;
-      }
-      let ok = 0, fail = 0;
-      for (const goodsIndex of list) {
-        try {
-          await tokenStore.sendMessageWithPromise(tokenId, "activity_buystoregoods", { activityId: 9, goodsIndex: Number(goodsIndex), buyNum: 1 }, 5000);
-          ok++;
-        } catch { fail++; }
-        await new Promise((r) => setTimeout(r, delayConfig.action));
-      }
-      addLog({ time: new Date().toLocaleTimeString(), message: `${token.name} 黑市购买完成: 成功${ok}, 失败${fail}`, type: "success" });
     });
   };
 
-  // 工具：判断错误是否属于"已领取/已满/未达标"等可忽略类
-  const isIgnorableErr = (msg) => {
-    const m = String(msg || "");
-    return ["已领取", "超出上限", "1100010", "1100060", "1100070", "12200050", "12200060", "12200040", "3500020", "200020"].some(k => m.includes(k));
-  };
+  const blackMarketPurchaseList = () => runStoreAccount("黑市购买清单", async (context) => {
+    if (getActivityWeek() !== "blackMarket") return { status: "skip", reason: "当前非黑市周" };
+    const settings = await loadSettings?.(context.tokenId);
+    const list = Array.isArray(settings?.blackMarketPurchaseList)
+      ? [...new Set(settings.blackMarketPurchaseList.map(Number))] : [];
+    if (!list.length) return { status: "skip", reason: "未配置黑市购买清单" };
+    if (list.some(index => !Number.isSafeInteger(index) || index < 0)) {
+      return { status: "error", reason: "黑市购买清单包含无效商品编号" };
+    }
+    return runShopPurchases(context, list.map(index => ({
+      name: '黑市商品 ' + index, cmd: 'activity_buystoregoods', params: { activityId: 9, goodsIndex: index, buyNum: 1 },
+    })), item => runStoreCommand(context, item), delayConfig.action);
+  });
 
-  // 充值累计奖励（积分好礼），循环 id 1-15
-  const charge_claimaddup_rewards = async () => {
-    await runBatch("积分好礼领取", async (tokenId, token) => {
-      let ok = 0, skip = 0;
-      for (let id = 1; id <= 15; id++) {
-        try {
-          await tokenStore.sendMessageWithPromise(tokenId, "charge_claimaddup", { id }, 5000);
-          ok++;
-        } catch (e) {
-          if (isIgnorableErr(e.message)) { skip++; } else { skip++; }
-        }
-        await new Promise((r) => setTimeout(r, delayConfig.action));
+  async function runStoreCommand({ send }, item, action = '购买') {
+    try {
+      const result = await send(item.cmd, item.params, 5000);
+      if (result == null) throw new Error('游戏未确认请求结果');
+      if (result?.error || (Number(result?.code) !== 0 && result?.code != null)) {
+        throw Object.assign(new Error(result.hint || result.error || '游戏拒绝请求'), {
+          serverRejected: true, serverErrorCode: result.code,
+        });
       }
-      addLog({ time: new Date().toLocaleTimeString(), message: `${token.name} 积分好礼领取完成: 成功${ok}, 跳过${skip}`, type: ok > 0 ? "success" : "info" });
-    });
-  };
+      return { status: 'ok', reason: action + '已获游戏应答' };
+    } catch (error) {
+      if (action === '领取' && /已领取|已领过|没有可领取|无可领取|奖励未达|领取条件不满足|没有达到领取条件/.test(error.message)) {
+        return { status: 'skip', reason: error.message };
+      }
+      return taskCommandError(item.name, error);
+    }
+  }
 
-  // 招募福利（周福利综合：根据活动周领对应免费礼 + 锤子 + 周一礼 + 砸金蛋）
-  const claim_recruit_welfare = async () => {
-    await runBatch("周免费礼领取", async (tokenId, token) => {
-      const week = getActivityWeek();
-      const isMonday = new Date().getDay() === 1;
-      const tasks = [
-        { name: "招募周免费礼", cmd: "activity_buystoregoods", params: { activityId: 6, goodsIndex: 0, buyNum: 1 }, when: week === "recruit" },
-        { name: "黑市周免费礼", cmd: "activity_buystoregoods", params: { activityId: 5, goodsIndex: 0, buyNum: 1 }, when: week === "blackMarket" },
-        { name: "宝箱周免费礼", cmd: "activity_buystoregoods", params: { activityId: 7, goodsIndex: 0, buyNum: 1 }, when: week === "box" },
-        { name: "宝箱周锤子奖励", cmd: "activity_claimredquenchreward", params: {}, when: week === "box" },
-        { name: "周一免费礼", cmd: "activity_claimrolluppack", params: { id: 17 }, when: isMonday },
-        { name: "砸金蛋", cmd: "item_openpack", params: { itemId: 6001, number: 10, index: 0 }, when: week === "box" },
-      ];
-      let ok = 0, skip = 0;
-      for (const tk of tasks) {
-        if (!tk.when) { skip++; continue; }
-        try {
-          await tokenStore.sendMessageWithPromise(tokenId, tk.cmd, tk.params, 5000);
-          ok++;
-          addLog({ time: new Date().toLocaleTimeString(), message: `${token.name} ${tk.name}领取成功`, type: "success" });
-        } catch (e) {
-          skip++;
-          if (!isIgnorableErr(e.message)) addLog({ time: new Date().toLocaleTimeString(), message: `${token.name} ${tk.name}失败: ${e.message}`, type: "warning" });
-        }
-        await new Promise((r) => setTimeout(r, delayConfig.action));
-      }
-      addLog({ time: new Date().toLocaleTimeString(), message: `${token.name} 周福利完成: 成功${ok}, 跳过${skip}`, type: "info" });
-    });
-  };
+  const claimItems = (context, items) => runShopPurchases(
+    context, items, item => runStoreCommand(context, item, '领取'), delayConfig.action, '领取',
+  );
 
-  // 怪异塔奖励全部领取（宝箱1-3 + 俱乐部目标4-9 + 俱乐部特权x4 + 通行证）
-  const claim_weird_tower_all = async () => {
-    await runBatch("怪异塔奖励领取", async (tokenId, token) => {
-      for (let taskId = 1; taskId <= 3; taskId++) {
-        try { await tokenStore.sendMessageWithPromise(tokenId, "evotower_claimtask", { taskId }, 5000); } catch {}
-        await new Promise((r) => setTimeout(r, delayConfig.action));
-      }
-      for (let taskId = 4; taskId <= 9; taskId++) {
-        try { await tokenStore.sendMessageWithPromise(tokenId, "evotower_claimlegiontask", { taskId }, 5000); } catch {}
-        await new Promise((r) => setTimeout(r, delayConfig.action));
-      }
-      for (let i = 0; i < 4; i++) {
-        try { await tokenStore.sendMessageWithPromise(tokenId, "evotower_claimlegionprivilege", {}, 5000); } catch {}
-        await new Promise((r) => setTimeout(r, delayConfig.action));
-      }
-      try { await tokenStore.sendMessageWithPromise(tokenId, "activity_battlepassrewardclaim", { battlePassId: 1003 }, 5000); } catch {}
-      addLog({ time: new Date().toLocaleTimeString(), message: `${token.name} 怪异塔奖励领取完成`, type: "success" });
-    });
-  };
+  const charge_claimaddup_rewards = () => runStoreAccount("积分好礼领取", context => claimItems(context,
+    Array.from({ length: 15 }, (_, index) => ({
+      name: '积分好礼 ' + (index + 1), cmd: 'charge_claimaddup', params: { id: index + 1 },
+    })),
+  ));
+
+  const claim_recruit_welfare = () => runStoreAccount("周免费礼领取", context => {
+    const week = getActivityWeek();
+    const monday = new Date(Date.now() + 8 * 3600000).getUTCDay() === 1;
+    const items = [
+      { name: "招募周免费礼", cmd: "activity_buystoregoods", params: { activityId: 6, goodsIndex: 0, buyNum: 1 }, when: week === "recruit" },
+      { name: "黑市周免费礼", cmd: "activity_buystoregoods", params: { activityId: 5, goodsIndex: 0, buyNum: 1 }, when: week === "blackMarket" },
+      { name: "宝箱周免费礼", cmd: "activity_buystoregoods", params: { activityId: 7, goodsIndex: 0, buyNum: 1 }, when: week === "box" },
+      { name: "宝箱周锤子奖励", cmd: "activity_claimredquenchreward", params: {}, when: week === "box" },
+      { name: "周一免费礼", cmd: "activity_claimrolluppack", params: { id: 17 }, when: monday },
+      { name: "砸金蛋", cmd: "item_openpack", params: { itemId: 6001, number: 10, index: 0 }, when: week === "box" },
+    ];
+    return claimItems(context, items.filter(item => item.when));
+  });
+
+  const claim_weird_tower_all = () => runStoreAccount("怪异塔奖励领取", context => claimItems(context, [
+    ...Array.from({ length: 3 }, (_, index) => ({
+      name: '怪异塔宝箱 ' + (index + 1), cmd: 'evotower_claimtask', params: { taskId: index + 1 },
+    })),
+    ...Array.from({ length: 6 }, (_, index) => ({
+      name: '怪异塔俱乐部目标 ' + (index + 4), cmd: 'evotower_claimlegiontask', params: { taskId: index + 4 },
+    })),
+    ...Array.from({ length: 4 }, (_, index) => ({
+      name: '怪异塔俱乐部特权 ' + (index + 1), cmd: 'evotower_claimlegionprivilege', params: {},
+    })),
+    { name: '怪异塔通行证', cmd: 'activity_battlepassrewardclaim', params: { battlePassId: 1003 } },
+  ]));
 
   /**
    * 领取周一免费礼包（活动卷轴礼包）

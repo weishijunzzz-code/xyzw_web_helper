@@ -1,5 +1,7 @@
 import { HERO_DICT } from "../HeroList.js";
 import { PEACH_TASKS } from "../PeachTaskIds.js";
+import { runAccountBatch } from "../../../src/utils/batch/runAccountBatch.js";
+import { claimFishingPoints, readItemStock, readTaskRole, taskCommandError, waitForTask } from "./taskState.js";
 
 /**
  * 开箱、钓鱼、招募类任务
@@ -18,9 +20,12 @@ function calculateBoxOpenPlan(params) {
 
   const woodenTotal = boxCounts[2001] || 0;
   const woodenUsable = Math.max(0, woodenTotal - woodenReserve);
-  const bronzeAvailable = Math.floor((boxCounts[2002] || 0) / 10) * 10;
-  const goldAvailable = Math.floor((boxCounts[2003] || 0) / 10) * 10;
-  const platinumAvailable = Math.floor((boxCounts[2004] || 0) / 10) * 10;
+  const available = (id, points) => Math.min(Math.floor((boxCounts[id] || 0) / 10),
+    Math.ceil(targetPoints / (10 * points))) * 10;
+  const bronzeAvailable = available(2002, 10);
+  const goldAvailable = available(2003, 20);
+  const platinumAvailable = available(2004, 50);
+  if (woodenTotal + bronzeAvailable * 10 + goldAvailable * 20 + platinumAvailable * 50 < targetPoints) return null;
 
   let bestPlan = null;
   let minExcess = Infinity;
@@ -87,7 +92,7 @@ function calculateBoxOpenPlan(params) {
             const totalWooden = w + woodenForFill;
             // 凑零时允许使用所有木质箱子
             if (totalWooden <= woodenTotal) {
-              const excess = 0;
+              const excess = totalPoints + woodenForFill - targetPoints;
               const isBetter =
                 excess < minExcess ||
                 (excess === minExcess && p < minPlatinum) ||
@@ -181,7 +186,6 @@ export function createTasksItem(deps) {
     2004: "铂金宝箱",
   };
 
-  const fishNames = { 1: "普通鱼竿", 2: "黄金鱼竿" };
 
   const heroIds = Object.keys(HERO_DICT).map(Number);
 
@@ -886,691 +890,146 @@ export function createTasksItem(deps) {
     message.success("一键灯神扫荡结束");
   };
 
-  const batchOpenBox = async (isScheduledTask = false) => {
-    if (selectedTokens.value.length === 0) return;
 
-    isRunning.value = true;
-    shouldStop.value = false;
-
-    const boxType = isScheduledTask
-      ? batchSettings.defaultBoxType
-      : helperSettings.boxType;
-    const totalCount = isScheduledTask
-      ? batchSettings.boxCount
-      : helperSettings.count;
-    const batches = Math.floor(totalCount / 10);
-    const remainder = totalCount % 10;
-
-    selectedTokens.value.forEach((id) => {
-      tokenStatus.value[id] = "waiting";
-    });
-
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
-
-      tokenStatus.value[tokenId] = "running";
-
-      const token = tokens.value.find((t) => t.id === tokenId);
-
-      try {
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== 开始批量开箱: ${token.name} ===`,
-          type: "info",
-        });
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 宝箱类型: ${boxNames[boxType]}, 数量: ${totalCount}`,
-          type: "info",
-        });
-
-        await ensureConnection(tokenId);
-
-        for (let i = 0; i < batches && !shouldStop.value; i++) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "item_openbox",
-            { itemId: boxType, number: 10 },
-            5000,
-          );
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 开箱进度: ${(i + 1) * 10}/${totalCount}`,
-            type: "info",
-          });
-          await new Promise((r) => setTimeout(r, delayConfig.action));
-        }
-
-        if (remainder > 0 && !shouldStop.value) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "item_openbox",
-            { itemId: boxType, number: remainder },
-            5000,
-          );
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 开箱进度: ${totalCount}/${totalCount}`,
-            type: "info",
-          });
-        }
-        await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "item_batchclaimboxpointreward",
-        );
-        await new Promise((r) => setTimeout(r, delayConfig.action));
-        await tokenStore.sendMessage(tokenId, "role_getroleinfo");
-        tokenStatus.value[tokenId] = "completed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== ${token.name} 开箱完成 ===`,
-          type: "success",
-        });
-      } catch (error) {
-        console.error(error);
-        tokenStatus.value[tokenId] = "failed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `开箱失败: ${error.message}`,
-          type: "error",
-        });
-      } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
+  const runItemAccount = (name, operation) => {
+    deps.accountOutcomes ||= {};
+    return runAccountBatch(deps, name, async context => {
+      try { return await operation(context); }
+      finally {
+        tokenStore.closeWebSocketConnection(context.tokenId);
         releaseConnectionSlot();
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
-          type: "info",
-        });
       }
     });
-
-    await Promise.all(taskPromises);
-
-    isRunning.value = false;
-    currentRunningTokenId.value = null;
-    message.success("批量开箱结束");
   };
 
-  /**
-   * 批量钓鱼
-   */
-  const batchFish = async (isScheduledTask = false) => {
-    if (selectedTokens.value.length === 0) return;
+  const configuredItemBatch = (name, count, operation) => runItemAccount(name, async context => {
+    const quantity = Number(count);
+    if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10000) {
+      return { status: 'error', reason: name + '数量必须是 1–10000 的整数' };
+    }
+    return operation(context, quantity);
+  });
 
-    isRunning.value = true;
-    shouldStop.value = false;
-
-    const fishType = isScheduledTask
-      ? batchSettings.defaultFishType
-      : helperSettings.fishType;
-    const totalCount = isScheduledTask
-      ? batchSettings.fishCount
-      : helperSettings.count;
-
-    selectedTokens.value.forEach((id) => {
-      tokenStatus.value[id] = "waiting";
-    });
-
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
-
-      tokenStatus.value[tokenId] = "running";
-
-      const token = tokens.value.find((t) => t.id === tokenId);
-
+  async function consumeItemBatch({ tokenId, send, stopped }, { quantity, itemId, name, consume, reward }) {
+    const readRole = () => readTaskRole(tokenStore, tokenId);
+    let remaining = Math.min(quantity, readItemStock(await readRole(), itemId));
+    let done = 0;
+    const steps = [];
+    while (remaining > 0 && !stopped()) {
+      const count = Math.min(remaining, 10);
       try {
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== 开始批量钓鱼: ${token.name} ===`,
-          type: "info",
-        });
-        
-        await ensureConnection(tokenId);
-
-        let role = tokenStore.gameData?.roleInfo?.role;
-        if (!role) {
-           try {
-             const roleInfo = await tokenStore.sendGetRoleInfo(tokenId);
-             role = roleInfo?.role;
-           } catch {}
-        }
-        const rodId = fishType === 1 ? 1011 : 1012;
-        const rodCount = role?.items?.[rodId]?.quantity || 0;
-
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 鱼竿类型: ${fishNames[fishType]}, 目标数量: ${totalCount}, 当前库存: ${rodCount}`,
-          type: "info",
-        });
-
-        let availableCount = totalCount;
-        if (rodCount < totalCount) {
-             addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 库存不足 (${rodCount} < ${totalCount})，将仅消耗现有库存`,
-                type: "warning",
-             });
-             availableCount = rodCount;
-        }
-
-        if (availableCount <= 0) {
-            addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 没有可用的鱼竿，停止任务`,
-                type: "warning",
-            });
-            tokenStatus.value[tokenId] = "completed";
-            return;
-        }
-
-        const batches = Math.floor(availableCount / 10);
-        const remainder = availableCount % 10;
-
-        for (let i = 0; i < batches && !shouldStop.value; i++) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "artifact_lottery",
-            { type: fishType, lotteryNumber: 10, newFree: true },
-            5000,
-          );
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 钓鱼进度: ${(i + 1) * 10}/${availableCount}`,
-            type: "info",
-          });
-
-          if ((i + 1) % 5 === 0 && i < batches - 1) {
-             try {
-                const roleRes = await tokenStore.sendMessageWithPromise(
-                  tokenId,
-                  "role_getroleinfo",
-                  {},
-                  5000,
-                );
-                const currentRole = roleRes?.role || roleRes?.data?.role;
-                if (currentRole) {
-                    const currentRodCount = currentRole.items?.[rodId]?.quantity || 0;
-                    
-                    if (currentRodCount < 10) {
-                        addLog({
-                            time: new Date().toLocaleTimeString(),
-                            message: `${token.name} 同步后发现鱼竿不足 (${currentRodCount} < 10)，停止后续批量任务`,
-                            type: "warning",
-                        });
-                        break; 
-                    }
-                }
-             } catch (e) {
-                 // ignore
-             }
-          }
-
-          await new Promise((r) => setTimeout(r, delayConfig.action));
-        }
-
-        if (remainder > 0 && !shouldStop.value) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "artifact_lottery",
-            { type: fishType, lotteryNumber: remainder, newFree: true },
-            5000,
-          );
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 钓鱼进度: ${availableCount}/${availableCount}`,
-            type: "info",
-          });
-        }
-        try {
-           const roleRes = await tokenStore.sendMessageWithPromise(
-             tokenId,
-             "role_getroleinfo",
-             {},
-             5000,
-           );
-           const currentRole = roleRes?.role || roleRes?.data?.role;
-           if (currentRole) {
-              const points = currentRole.statistics?.["artifact:point"] || 0;
-              const exchangeCount = Math.floor(points / 20);
-              
-              if (exchangeCount > 0) {
-                 addLog({
-                    time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 检测到鱼竿累计使用 ${points}，开始领取 ${exchangeCount} 次累计奖励`,
-                    type: "info",
-                 });
-                 
-                 for (let k = 0; k < exchangeCount && !shouldStop.value; k++) {
-                    try {
-                       await tokenStore.sendMessageWithPromise(
-                         tokenId,
-                         "artifact_exchange",
-                         {},
-                         3000
-                       );
-                       await new Promise((r) => setTimeout(r, 500)); 
-                    } catch (err) {
-                       addLog({
-                          time: new Date().toLocaleTimeString(),
-                          message: `${token.name} 领取累计奖励失败 (第${k+1}次): ${err.message}`,
-                          type: "warning",
-                       });
-                       break;
-                    }
-                 }
-                 addLog({
-                    time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 累计奖励领取结束`,
-                    type: "success",
-                 });
-              }
-           }
-        } catch (e) {
-           addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 检查累计奖励失败: ${e.message}`,
-              type: "warning",
-           });
-        }
-
-        tokenStatus.value[tokenId] = "completed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} === 钓鱼完成 ===`,
-          type: "success",
-        });
+        await consume(send, count);
+        done += count;
+        remaining -= count;
       } catch (error) {
-        console.error(error);
-        tokenStatus.value[tokenId] = "failed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `钓鱼失败: ${error.message}`,
-          type: "error",
-        });
-      } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
-          type: "info",
-        });
+        steps.push(taskCommandError(name, error));
+        break;
       }
-    });
-
-    await Promise.all(taskPromises);
-
-    isRunning.value = false;
-    currentRunningTokenId.value = null;
-    message.success("批量钓鱼结束");
-  };
-
-  /**
-   * 批量招募
-   */
-  const batchRecruit = async (isScheduledTask = false) => {
-    if (selectedTokens.value.length === 0) return;
-
-    isRunning.value = true;
-    shouldStop.value = false;
-
-    const totalCount = isScheduledTask
-      ? batchSettings.recruitCount
-      : helperSettings.count;
-    const batches = Math.floor(totalCount / 10);
-    const remainder = totalCount % 10;
-
-    selectedTokens.value.forEach((id) => {
-      tokenStatus.value[id] = "waiting";
-    });
-
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
-
-      tokenStatus.value[tokenId] = "running";
-
-      const token = tokens.value.find((t) => t.id === tokenId);
-
-      try {
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== 开始批量招募: ${token.name} ===`,
-          type: "info",
-        });
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 招募数量: ${totalCount}`,
-          type: "info",
-        });
-
-        await ensureConnection(tokenId);
-
-        for (let i = 0; i < batches && !shouldStop.value; i++) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "hero_recruit",
-            { recruitType: 1, recruitNumber: 10 },
-            5000,
-          );
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `招募进度: ${(i + 1) * 10}/${totalCount}`,
-            type: "info",
-          });
-          await new Promise((r) => setTimeout(r, delayConfig.action));
-        }
-
-        if (remainder > 0 && !shouldStop.value) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "hero_recruit",
-            { recruitType: 1, recruitNumber: remainder },
-            5000,
-          );
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `招募进度: ${totalCount}/${totalCount}`,
-            type: "info",
-          });
-        }
-
-        await tokenStore.sendMessage(tokenId, "role_getroleinfo");
-        tokenStatus.value[tokenId] = "completed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== ${token.name} 招募完成 ===`,
-          type: "success",
-        });
-      } catch (error) {
-        console.error(error);
-        tokenStatus.value[tokenId] = "failed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `招募失败: ${error.message}`,
-          type: "error",
-        });
-      } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
-          type: "info",
-        });
+      if (remaining && !stopped()) await waitForTask(delayConfig.action);
+      if (remaining && done % 50 === 0 && !stopped()) {
+        try { remaining = Math.min(remaining, readItemStock(await readRole(), itemId)); }
+        catch (error) { steps.push(taskCommandError('复查道具库存', error)); break; }
       }
-    });
+    }
+    if (done && reward && !stopped()) steps.push(...await reward({ readRole, send, stopped }));
+    const failed = steps.find(step => step.status === 'error' || step.status === 'unverified');
+    let status = done === quantity ? 'ok' : 'incomplete';
+    if (failed) status = done ? 'partial' : failed.status;
+    else if (stopped() && !done) status = 'skip';
+    const reason = ['游戏确认' + name + ' ' + done + '/' + quantity + ' 次',
+      failed?.reason || (stopped() ? '用户停止本轮' : done < quantity ? '道具库存不足' : '')].filter(Boolean).join('；');
+    return { status, reason, steps };
+  }
 
-    await Promise.all(taskPromises);
+  const batchOpenBox = (scheduled = false) => configuredItemBatch(
+    '开箱', scheduled ? batchSettings.boxCount : helperSettings.count, (context, quantity) => {
+      const itemId = Number(scheduled ? batchSettings.defaultBoxType : helperSettings.boxType);
+      if (!Object.hasOwn(boxNames, itemId)) return { status: 'error', reason: '宝箱类型无效' };
+      return consumeItemBatch(context, {
+        quantity, itemId, name: '开箱',
+        consume: (send, number) => send('item_openbox', { itemId, number }, 5000),
+        reward: async ({ send }) => {
+          try {
+            await send('item_batchclaimboxpointreward', {}, 8000);
+            return [{ name: '领取宝箱积分奖励', status: 'ok', reason: '游戏已响应' }];
+          } catch (error) { return [taskCommandError('领取宝箱积分奖励', error)]; }
+        },
+      });
+    },
+  );
 
-    isRunning.value = false;
-    currentRunningTokenId.value = null;
-    message.success("批量招募结束");
-  };
+  const batchFish = (scheduled = false) => configuredItemBatch(
+    '钓鱼', scheduled ? batchSettings.fishCount : helperSettings.count, (context, quantity) => {
+      const type = Number(scheduled ? batchSettings.defaultFishType : helperSettings.fishType);
+      if (type !== 1 && type !== 2) return { status: 'error', reason: '鱼竿类型无效' };
+      return consumeItemBatch(context, {
+        quantity, itemId: type === 1 ? 1011 : 1012, name: '钓鱼',
+        consume: (send, lotteryNumber) => send('artifact_lottery', { type, lotteryNumber, newFree: true }, 8000),
+        reward: claimFishingPoints,
+      });
+    },
+  );
 
-  const batchOpenBoxByPoints = async (isScheduledTask = false) => {
-    if (selectedTokens.value.length === 0) return;
+  const batchRecruit = (scheduled = false) => configuredItemBatch(
+    '招募', scheduled ? batchSettings.recruitCount : helperSettings.count, (context, quantity) =>
+      consumeItemBatch(context, {
+        quantity, itemId: 1001, name: '招募',
+        consume: (send, recruitNumber) => send('hero_recruit', { recruitType: 1, recruitNumber }, 5000),
+      }),
+  );
 
-    isRunning.value = true;
-    shouldStop.value = false;
+  async function openPlannedBoxes({ send, stopped }, boxCounts, targetPoints, claimReward) {
+    if (!Number.isSafeInteger(targetPoints) || targetPoints < 1 || targetPoints > 1000000) {
+      return { status: 'error', reason: '目标积分无效' };
+    }
+    const plan = calculateBoxOpenPlan({ boxCounts, targetPoints, woodenReserve: 200 });
+    if (!plan) return { status: 'incomplete', reason: '现有宝箱不足以补齐目标积分，已保留库存' };
 
-    const targetPoints = isScheduledTask
-      ? batchSettings.targetBoxPoints
-      : helperSettings.targetPoints;
-
-    const boxPriority = [
-      { id: 2001, name: "木质宝箱", points: 1, reserve: 200 },
-      { id: 2002, name: "青铜宝箱", points: 10, reserve: 0 },
-      { id: 2003, name: "黄金宝箱", points: 20, reserve: 0 },
-      { id: 2004, name: "铂金宝箱", points: 50, reserve: 0 },
+    const boxes = [
+      { id: 2001, count: plan.wooden, points: 1 },
+      { id: 2002, count: plan.bronze, points: 10 },
+      { id: 2003, count: plan.gold, points: 20 },
+      { id: 2004, count: plan.platinum, points: 50 },
     ];
-
-    selectedTokens.value.forEach((id) => {
-      tokenStatus.value[id] = "waiting";
-    });
-
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
-
-      tokenStatus.value[tokenId] = "running";
-      const token = tokens.value.find((t) => t.id === tokenId);
-
-      try {
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== 开始按积分开箱: ${token.name} ===`,
-          type: "info",
-        });
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 目标积分: ${targetPoints}`,
-          type: "info",
-        });
-
-        await ensureConnection(tokenId);
-
-        const roleInfoRes = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "role_getroleinfo",
-          {},
-          5000,
-        );
-        const role = roleInfoRes?.role || roleInfoRes?.data?.role || {};
-        const items = role.items || {};
-
-        const boxInventory = {};
-        let totalAvailablePoints = 0;
-
-        for (const box of boxPriority) {
-          const count = items[box.id]?.quantity || 0;
-          boxInventory[box.id] = count;
-          totalAvailablePoints += count * box.points;
+    let confirmedPoints = 0;
+    const steps = [];
+    openBoxes: for (const { id, count, points } of boxes) {
+      for (let remaining = count; remaining > 0 && !stopped();) {
+        const number = Math.min(10, remaining);
+        try {
+          await send('item_openbox', { itemId: id, number }, 8000);
+          remaining -= number;
+          confirmedPoints += number * points;
+        } catch (error) {
+          steps.push(taskCommandError('开启' + boxNames[id], error));
+          break openBoxes;
         }
-
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 箱子库存: 木质=${boxInventory[2001]}, 青铜=${boxInventory[2002]}, 黄金=${boxInventory[2003]}, 铂金=${boxInventory[2004]}`,
-          type: "info",
-        });
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 可获得总积分: ${totalAvailablePoints}`,
-          type: "info",
-        });
-
-        if (totalAvailablePoints < targetPoints) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 积分不足! 需要 ${targetPoints}, 可获得 ${totalAvailablePoints}`,
-            type: "error",
-          });
-          tokenStatus.value[tokenId] = "failed";
-          return;
-        }
-
-        const boxToOpen = {};
-        let remainingPoints = targetPoints;
-
-        const woodenAvailable = boxInventory[2001] - 200;
-        if (woodenAvailable >= 10) {
-          const woodenPoints = woodenAvailable * 1;
-          const pointsNeeded = Math.min(woodenPoints, remainingPoints);
-          let woodenToOpen = Math.min(pointsNeeded, woodenAvailable);
-          woodenToOpen = Math.floor(woodenToOpen / 10) * 10;
-          if (woodenToOpen === 0 && woodenAvailable >= 10 && pointsNeeded > 0) {
-            woodenToOpen = 10;
-          }
-          
-          if (woodenToOpen >= 10) {
-            boxToOpen[2001] = woodenToOpen;
-            remainingPoints -= woodenToOpen * 1;
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 计划开 木质宝箱: ${woodenToOpen} 个 (积分: ${woodenToOpen})`,
-              type: "info",
-            });
-          }
-        }
-
-        if (remainingPoints > 0) {
-          const bronzeAvailable = Math.floor(boxInventory[2002] / 10) * 10;
-          const goldAvailable = Math.floor(boxInventory[2003] / 10) * 10;
-          const platinumAvailable = Math.floor(boxInventory[2004] / 10) * 10;
-          const woodenTotal = Math.floor(boxInventory[2001] / 10) * 10;
-
-          let bestResult = null;
-          let minWaste = Infinity;
-
-          for (let bronze = 0; bronze <= bronzeAvailable; bronze += 10) {
-            const bronzePoints = bronze * 10;
-            if (bronzePoints > remainingPoints) break;
-            
-            for (let gold = 0; gold <= goldAvailable; gold += 10) {
-              const goldPoints = gold * 20;
-              if (bronzePoints + goldPoints > remainingPoints) break;
-              
-              const afterBronzeGold = remainingPoints - bronzePoints - goldPoints;
-              
-              for (let platinum = 0; platinum <= platinumAvailable; platinum += 10) {
-                const platinumPoints = platinum * 50;
-                if (platinumPoints > afterBronzeGold) break;
-                
-                const afterPlatinum = afterBronzeGold - platinumPoints;
-                
-                let wooden = 0;
-                if (afterPlatinum > 0) {
-                  wooden = Math.ceil(afterPlatinum / 10) * 10;
-                  if (wooden > woodenTotal || wooden > 100) continue;
-                }
-                
-                const totalPoints = bronzePoints + goldPoints + platinumPoints + wooden;
-                const waste = totalPoints - targetPoints;
-                
-                if (waste >= 0 && waste < minWaste) {
-                  minWaste = waste;
-                  bestResult = { bronze, gold, platinum, wooden, totalPoints };
-                  if (waste === 0) break;
-                }
-              }
-              if (minWaste === 0) break;
-            }
-            if (minWaste === 0) break;
-          }
-
-          if (bestResult) {
-            if (bestResult.bronze > 0) {
-              boxToOpen[2002] = bestResult.bronze;
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 计划开 青铜宝箱: ${bestResult.bronze} 个 (积分: ${bestResult.bronze * 10})`,
-                type: "info",
-              });
-            }
-            if (bestResult.gold > 0) {
-              boxToOpen[2003] = bestResult.gold;
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 计划开 黄金宝箱: ${bestResult.gold} 个 (积分: ${bestResult.gold * 20})`,
-                type: "info",
-              });
-            }
-            if (bestResult.platinum > 0) {
-              boxToOpen[2004] = bestResult.platinum;
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 计划开 铂金宝箱: ${bestResult.platinum} 个 (积分: ${bestResult.platinum * 50})`,
-                type: "info",
-              });
-            }
-            if (bestResult.wooden > 0) {
-              boxToOpen[2001] = (boxToOpen[2001] || 0) + bestResult.wooden;
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 计划开 木质宝箱: ${bestResult.wooden} 个 (积分: ${bestResult.wooden})`,
-                type: "info",
-              });
-            }
-            remainingPoints = 0;
-          }
-        }
-
-        for (const box of boxPriority) {
-          if (shouldStop.value) break;
-
-          const count = boxToOpen[box.id] || 0;
-          if (count <= 0) continue;
-
-          const batches = Math.floor(count / 10);
-          const remainder = count % 10;
-
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 开始开 ${box.name}: ${count} 个`,
-            type: "info",
-          });
-
-          for (let i = 0; i < batches && !shouldStop.value; i++) {
-            await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "item_openbox",
-              { itemId: box.id, number: 10 },
-              5000,
-            );
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} ${box.name} 开箱进度: ${(i + 1) * 10}/${count}`,
-              type: "info",
-            });
-            await new Promise((r) => setTimeout(r, delayConfig.action));
-          }
-
-          if (remainder > 0 && !shouldStop.value) {
-            await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "item_openbox",
-              { itemId: box.id, number: remainder },
-              5000,
-            );
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} ${box.name} 开箱进度: ${count}/${count}`,
-              type: "info",
-            });
-          }
-        }
-
-        await tokenStore.sendMessage(tokenId, "role_getroleinfo");
-        tokenStatus.value[tokenId] = "completed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== ${token.name} 按积分开箱完成 ===`,
-          type: "success",
-        });
-      } catch (error) {
-        console.error(error);
-        tokenStatus.value[tokenId] = "failed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `按积分开箱失败: ${error.message}`,
-          type: "error",
-        });
-      } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
-          type: "info",
-        });
+        if (!stopped()) await waitForTask(delayConfig.action);
       }
-    });
+    }
+    if (claimReward && confirmedPoints >= targetPoints && !stopped()) {
+      try {
+        await send('item_batchclaimboxpointreward', {}, 8000);
+        steps.push({ name: '领取宝箱积分奖励', status: 'ok', reason: '游戏已响应' });
+      } catch (error) { steps.push(taskCommandError('领取宝箱积分奖励', error)); }
+    }
+    const failure = steps.find(step => step.status === 'error' || step.status === 'unverified');
+    const status = failure ? (confirmedPoints ? 'partial' : failure.status)
+      : confirmedPoints >= targetPoints ? 'ok' : stopped() && !confirmedPoints ? 'skip' : 'incomplete';
+    const reason = ['开箱已确认积分 ' + confirmedPoints + '/' + targetPoints,
+      failure?.reason || (stopped() ? '用户停止本轮' : '')].filter(Boolean).join('；');
+    return { status, reason, steps };
+  }
 
-    await Promise.all(taskPromises);
+  async function boxStock(tokenId) {
+    const role = await readTaskRole(tokenStore, tokenId);
+    return Object.fromEntries([2001, 2002, 2003, 2004].map(id => [id, readItemStock(role, id)]));
+  }
 
-    isRunning.value = false;
-    currentRunningTokenId.value = null;
-    message.success("按积分开箱结束");
-  };
+  const batchOpenBoxByPoints = (scheduled = false) => runItemAccount('按积分开箱', async context => {
+    const points = Number(scheduled ? batchSettings.targetBoxPoints : helperSettings.targetPoints);
+    return openPlannedBoxes(context, await boxStock(context.tokenId), points, false);
+  });
 
   // 批量开碎片礼包/福袋
   const batchOpenFragmentPacks = async () => {
@@ -1671,265 +1130,19 @@ export function createTasksItem(deps) {
    * 一键补齐箱子周任务
    * @param {boolean} claimReward - 是否领取积分奖励
    */
-  const batchTopUpBoxWeek = async (claimReward = false) => {
-    if (selectedTokens.value.length === 0) return;
 
-    // 只在非定时任务模式下初始化状态
-    if (!isRunning.value) {
-      isRunning.value = true;
-      shouldStop.value = false;
-
-      selectedTokens.value.forEach((id) => {
-        tokenStatus.value[id] = "waiting";
-      });
-    }
-
-    const boxPriority = [
-      { id: 2001, name: "木质宝箱", points: 1, reserve: 200 },
-      { id: 2002, name: "青铜宝箱", points: 10, reserve: 0 },
-      { id: 2003, name: "黄金宝箱", points: 20, reserve: 0 },
-      { id: 2004, name: "铂金宝箱", points: 50, reserve: 0 },
-    ];
-
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
-
-      tokenStatus.value[tokenId] = "running";
-      const token = tokens.value.find((t) => t.id === tokenId);
-
-      try {
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== 开始自动补齐箱子周任务: ${token.name} ===`,
-          type: "info",
-        });
-
-        const weekInfo = isBoxWeek();
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 当前活动周: ${weekInfo.current} (isBoxWeek: ${weekInfo.isBoxWeek})`,
-          type: "info",
-        });
-
-        if (!weekInfo.isBoxWeek) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 当前不是箱子周，跳过补齐`,
-            type: "info",
-          });
-          tokenStatus.value[tokenId] = "completed";
-          return;
-        }
-
-        await ensureConnection(tokenId);
-
-        // 获取活动数据
-        const actResult = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "activity_get",
-          {},
-          10000,
-        );
-
-        const act = actResult?.activity || actResult?.body?.activity || actResult;
-        const myTotalInfo = act?.myTotalInfo || {};
-        const activityConfig = act?.activity || [];
-
-        const boxActivity = activityConfig.find(a => a.id === 2);
-        const maxPoints = boxActivity?.data?.rewards?.slice(-1)[0]?.num || 8000;
-
-        const boxProgress = myTotalInfo?.['2'] || {};
-        const currentPoints = Number(boxProgress?.num || 0);
-
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 箱子周进度: 当前积分: ${currentPoints}/${maxPoints}`,
-          type: "info",
-        });
-
-        if (currentPoints === 0 || currentPoints >= maxPoints) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 当前轮次无需补齐`,
-            type: "info",
-          });
-          tokenStatus.value[tokenId] = "completed";
-          return;
-        }
-
-        const neededPoints = maxPoints - currentPoints;
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 需要补齐积分: ${neededPoints}`,
-          type: "info",
-        });
-
-        // 获取角色信息（箱子库存）
-        const roleInfoRes = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "role_getroleinfo",
-          {},
-          5000,
-        );
-        const role = roleInfoRes?.role || roleInfoRes?.data?.role || {};
-        const items = role.items || {};
-
-        const boxInventory = {};
-        let totalAvailablePoints = 0;
-
-        for (const box of boxPriority) {
-          const count = items[box.id]?.quantity || 0;
-          boxInventory[box.id] = count;
-          totalAvailablePoints += count * box.points;
-        }
-
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 箱子库存: 木质=${boxInventory[2001]}, 青铜=${boxInventory[2002]}, 黄金=${boxInventory[2003]}, 铂金=${boxInventory[2004]}`,
-          type: "info",
-        });
-
-        if (totalAvailablePoints < neededPoints) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 积分不足! 需要 ${neededPoints}, 可获得 ${totalAvailablePoints}`,
-            type: "warning",
-          });
-        }
-
-        // 计算补齐方案
-        const bestPlan = calculateBoxOpenPlan({
-          boxCounts: boxInventory,
-          targetPoints: neededPoints,
-          woodenReserve: 200
-        });
-
-        if (!bestPlan) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 无法找到合适的补齐方案`,
-            type: "error",
-          });
-          tokenStatus.value[tokenId] = "failed";
-          return;
-        }
-
-        const boxToOpen = {};
-        if (bestPlan.wooden > 0) boxToOpen[2001] = bestPlan.wooden;
-        if (bestPlan.bronze > 0) boxToOpen[2002] = bestPlan.bronze;
-        if (bestPlan.gold > 0) boxToOpen[2003] = bestPlan.gold;
-        if (bestPlan.platinum > 0) boxToOpen[2004] = bestPlan.platinum;
-
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 补齐方案: 木质=${bestPlan.wooden}, 青铜=${bestPlan.bronze}, 黄金=${bestPlan.gold}, 铂金=${bestPlan.platinum}`,
-          type: "info",
-        });
-
-        // 执行开箱
-        for (const box of boxPriority) {
-          if (shouldStop.value) break;
-
-          const count = boxToOpen[box.id] || 0;
-          if (count <= 0) continue;
-
-          const batches = Math.floor(count / 10);
-          const remainder = count % 10;
-
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 开始开 ${box.name}: ${count} 个`,
-            type: "info",
-          });
-
-          for (let i = 0; i < batches && !shouldStop.value; i++) {
-            await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "item_openbox",
-              { itemId: box.id, number: 10 },
-              5000,
-            );
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} ${box.name} 开箱进度: ${(i + 1) * 10}/${count}`,
-              type: "info",
-            });
-            await new Promise((r) => setTimeout(r, delayConfig.action));
-          }
-
-          if (remainder > 0 && !shouldStop.value) {
-            await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "item_openbox",
-              { itemId: box.id, number: remainder },
-              5000,
-            );
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} ${box.name} 开箱进度: ${count}/${count}`,
-              type: "info",
-            });
-          }
-        }
-
-        // 根据配置决定是否领取积分奖励
-        if (claimReward) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 补齐完成，领取宝箱积分奖励`,
-            type: "info",
-          });
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "item_batchclaimboxpointreward",
-            {},
-            5000,
-          );
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 宝箱积分奖励领取成功`,
-            type: "success",
-          });
-        } else {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 补齐完成，跳过领取宝箱积分奖励`,
-            type: "info",
-          });
-        }
-
-        await tokenStore.sendMessage(tokenId, "role_getroleinfo");
-        tokenStatus.value[tokenId] = "completed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== ${token.name} 自动补齐箱子周任务完成 ===`,
-          type: "success",
-        });
-      } catch (error) {
-        console.error(error);
-        tokenStatus.value[tokenId] = "failed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `补齐箱子周任务失败: ${error.message}`,
-          type: "error",
-        });
-      } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
-          type: "info",
-        });
-      }
-    });
-
-    await Promise.all(taskPromises);
-
-    currentRunningTokenId.value = null;
-    isRunning.value = false;
-    shouldStop.value = false;
-  };
+  const batchTopUpBoxWeek = (claimReward = false) => runItemAccount('补齐箱子周', async context => {
+    if (!isBoxWeek().isBoxWeek) return { status: 'skip', reason: '当前不是箱子周' };
+    const response = await context.send('activity_get', {}, 10000);
+    const activity = response?.activity ?? response?.body?.activity ?? response?.data?.activity ?? response;
+    if (!activity?.myTotalInfo) throw new Error('游戏未返回箱子周进度');
+    const current = Number(activity.myTotalInfo[2]?.num ?? 0);
+    const request = Array.isArray(activity.activity) ? activity.activity.find(item => item.id === 2) : undefined;
+    const limit = Number(request?.data?.rewards?.at(-1)?.num ?? 8000);
+    if (!Number.isSafeInteger(current) || current < 0 || !Number.isSafeInteger(limit) || limit < 1) throw new Error('箱子周进度无效');
+    if (!current || current >= limit) return { status: 'skip', reason: '当前箱子周轮次无需补齐' };
+    return openPlannedBoxes(context, await boxStock(context.tokenId), limit - current, claimReward);
+  });
 
   /**
    * 一键补齐箱子周任务（不领积分）

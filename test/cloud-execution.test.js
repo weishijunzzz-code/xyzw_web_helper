@@ -4,6 +4,8 @@ import { setImmediate } from 'node:timers/promises';
 import { campCalendar } from '../server/lib/batch/campChallengeRunner.js';
 import { DAILY_REWARD_CHECK, DAILY_REWARD_VERSION, reconcileDailyRewards } from '../server/lib/dailyRewards.js';
 import { DailyTaskRunner } from '../server/lib/dailyTaskRunner.js';
+import { GameManager } from '../server/lib/gameManager.js';
+import { runCloudDailyArena } from '../server/lib/dailyArena.js';
 import { createRun, getRun, prepareRetry } from '../server/lib/executionHistory.js';
 import { aggregateStatus, persistedResult } from '../server/lib/executionResults.js';
 import { createServerDeps } from '../server/lib/serverDeps.js';
@@ -452,6 +454,290 @@ test('daily retry skips duplicate status reads and collection claims that the se
   for (const name of ['竞技场免费战斗', '开始领取珍宝阁礼包', '领取珍宝阁免费礼包']) {
     assert.equal(result.steps.find(step => step.name === name).status, 'skip');
   }
+});
+
+test('daily arena gets the connection version before entering and safely handles a rejected battle and lost reply', async () => {
+  const userId = 'owner';
+  const id = 'a';
+  const tokens = [{ id, name: '竞技场测试' }];
+  const db = { getToken: (tokenId, owner) => tokenId === id && owner === userId ? tokens[0] : undefined,
+    getAllTokens: () => tokens };
+  const game = new GameManager(db, { connectionStatus() {} });
+  const calls = [];
+  let used = 2;
+  let target = 50;
+  let fights = 0;
+  let version;
+  const client = {
+    disconnect() {},
+    async sendWithPromise(cmd, params, _timeout, options) {
+      options.validateBeforeSend?.();
+      calls.push([cmd, params]);
+      if (cmd === 'role_getroleinfo') return { role: {
+        dailyTask: { dailyTime: 100, complete: {} },
+        items: { 1007: { quantity: 20 } },
+        statistics: { 'area:arena:last': used }, statisticsTime: { 'area:arena:last': 101 },
+      } };
+      if (cmd === 'presetteam_getinfo') return { presetTeamInfo: { useTeamId: 1 } };
+      if (cmd === 'fight_startlevel') return { battleData: { version: 'fixture-version' } };
+      if (cmd === 'arena_getareatarget') return { roleList: [{ roleId: ++target }] };
+      if (cmd === 'fight_startareaarena') {
+        version = params.battleVersion;
+        if (++fights === 1) throw Object.assign(new Error('服务器错误: 200750 - 未知错误'), { serverErrorCode: 200750 });
+        used++;
+        throw new Error('请求超时');
+      }
+      return {};
+    },
+  };
+  game.gameDataOwners.set(id, userId);
+  game.gameData.set(id, {});
+  game.connections.set(id, { userId, client, status: 'connected' });
+  let now = 0;
+  const result = await executeScheduledTask({ id: 'arena', name: '竞技场测试', tokenIds: [id],
+    settings: { selectedTasks: ['startBatch'] },
+    dailySettings: { a: { arenaFormation: 1, ignoreTimeCheck: true, arenaEnable: true, commandDelay: 0, taskDelay: 0 } },
+    retrySteps: { a: ['竞技场免费战斗'] },
+  }, userId, db, game, { accountSessionOptions: { now: () => now } });
+  const battle = result.results[0].accounts.details[0].steps[0];
+  assert.equal(battle.status, 'ok');
+  assert.deepEqual(battle.arena, { planned: 1, confirmed: 1 });
+  assert.equal(version, 'fixture-version');
+  assert.deepEqual(calls.filter(([cmd]) => /arena|fight_startlevel/.test(cmd)).map(([cmd, params]) => [cmd, params.targetId]), [
+    ['fight_startlevel', undefined],
+    ['arena_startarea', undefined], ['arena_getareatarget', undefined], ['fight_startareaarena', 51],
+    ['arena_startarea', undefined], ['arena_getareatarget', undefined], ['fight_startareaarena', 52],
+  ]);
+});
+
+test('daily arena discards a disconnected target and only reads after an unconfirmed write', async () => {
+  const calls = [];
+  let revision = 1;
+  let targets = 0;
+  const result = await runCloudDailyArena({
+    readRole: async () => {
+      calls.push('read');
+      return { dailyTask: { dailyTime: 100 }, statisticsTime: { 'area:arena:last': 101 }, statistics: { 'area:arena:last': 2 } };
+    },
+    prepare: async () => { calls.push('version-' + revision); },
+    command: async (cmd, params, _description, _timeout, options) => {
+      if (cmd === 'arena_getareatarget' && ++targets === 1) revision++;
+      options?.validateBeforeSend?.();
+      calls.push(cmd === 'fight_startareaarena' ? 'fight-' + params.targetId : cmd);
+      if (cmd === 'arena_getareatarget') return [{ roleId: targets }];
+      if (cmd === 'fight_startareaarena') throw new Error('请求超时');
+    },
+    revision: () => revision, pause: async () => {}, validateDay() {},
+  });
+  assert.equal(result.status, 'unverified');
+  assert.deepEqual(calls, ['read', 'version-1', 'arena_startarea', 'arena_getareatarget',
+    'version-2', 'arena_startarea', 'arena_getareatarget', 'fight-2', 'read', 'read']);
+});
+
+
+test('cloud monthly fishing retries limited activity reads and records a failed delayed exchange as partial', async ({ mock }) => {
+  mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-31T01:00:00Z') });
+  const calls = [];
+  let progress = 319;
+  let monthlyReads = 0;
+  let pointsReads = 0;
+  const game = {
+    getWebSocketStatus: () => 'connected', disconnect() {},
+    async sendMessageWithPromise(_id, cmd, params) {
+      calls.push([cmd, params]);
+      if (cmd === 'role_getroleinfo') return { body: { role: {
+        items: { 1011: { quantity: 1 } },
+        statisticsTime: { 'artifact:normal:lottery:time': Date.now() / 1000 },
+        statistics: { 'artifact:point': progress === 320 && ++pointsReads > 1 ? 20 : 19 },
+      } } };
+      if (cmd === 'activity_get') {
+        if (++monthlyReads === 1) throw Object.assign(new Error('服务器错误: 200400'), { serverErrorCode: 200400 });
+        return { activity: { myMonthInfo: { 2: { num: progress } } } };
+      }
+      if (cmd === 'artifact_lottery') progress += params.lotteryNumber;
+      if (cmd === 'artifact_exchange') throw Object.assign(new Error('服务器错误: 200400 - 操作太快'), { serverErrorCode: 200400 });
+      return {};
+    },
+  };
+  let now = 0;
+  const result = await executeScheduledTask({ tokenIds: ['a'], settings: { selectedTasks: ['batchTopUpFish'] } },
+    'owner', { getAllTokens: () => [{ id: 'a', name: 'A' }] }, game,
+    { accountSessionOptions: { now: () => now, wait: async ms => { now += ms; } } });
+  const account = result.results[0].accounts.details[0];
+  assert.equal(account.status, 'partial');
+  assert.match(account.reason, /320\/320/);
+  assert.equal(account.steps[0].name, '领取金鱼竿奖励');
+  assert.match(account.steps[0].reason, /200400/);
+  assert.equal(pointsReads, 2);
+  assert.equal(monthlyReads, 3);
+  assert.deepEqual(calls.filter(([cmd]) => cmd.startsWith('artifact_')), [
+    ['artifact_lottery', { lotteryNumber: 1, newFree: true, type: 1 }],
+    ['artifact_exchange', {}],
+  ]);
+});
+
+test('cloud monthly arena warms the battle version, uses the batch opponent and exits on no target', async ({ mock }) => {
+  mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-31T01:00:00Z') });
+  const owner = 'owner';
+  const ids = ['a', 'no-target'];
+  const db = { getToken: id => ({ id, name: id }), getAllTokens: () => ids.map(id => ({ id, name: id })) };
+  const game = new GameManager(db, { connectionStatus() {} });
+  const calls = new Map();
+  for (const id of ids) {
+    const commands = [];
+    let fights = 0;
+    calls.set(id, commands);
+    game.gameDataOwners.set(id, owner);
+    game.gameData.set(id, {});
+    game.connections.set(id, { status: 'connected', userId: owner, client: {
+      disconnect() {},
+      async sendWithPromise(cmd, params, _timeout, options) {
+        options.validateBeforeSend?.();
+        commands.push([cmd, params]);
+        if (cmd === 'role_getroleinfo') return { data: { role: { items: { 1007: { quantity: 1 - fights } } } } };
+        if (cmd === 'activity_get') return { activity: { myArenaInfo: { num: 239 + fights } } };
+        if (cmd === 'presetteam_getinfo') return { presetTeamInfo: { useTeamId: 1 } };
+        if (cmd === 'fight_startlevel') return { battleData: { version: 9 } };
+        if (cmd === 'arena_getareatarget') return id === 'no-target' ? [] : {
+          roleList: [{ roleId: 10, rank: 4 }, { roleId: 20, rank: 980 }],
+          rankList: [{ roleId: 30, rank: 5 }],
+        };
+        if (cmd === 'fight_startareaarena') fights++;
+        return {};
+      },
+    } });
+  }
+  const result = await executeScheduledTask({ tokenIds: ids, settings: { selectedTasks: ['batchTopUpArena'] },
+    dailySettings: { a: { arenaFormation: 2 }, 'no-target': { arenaFormation: 2 } },
+    batchSettings: { refreshDelay: 0 },
+  }, owner, db, game);
+  const [completed, noTarget] = result.results[0].accounts.details;
+  assert.equal(completed.status, 'ok');
+  assert.equal(noTarget.status, 'incomplete');
+  assert.match(noTarget.reason, /未找到可用的竞技场对手/);
+  assert(calls.get('no-target').filter(([cmd]) => cmd === 'arena_getareatarget').length === 1);
+  assert.deepEqual(calls.get('no-target').filter(([cmd]) => cmd === 'presetteam_saveteam').map(([, params]) => params.teamId), [2, 1]);
+  assert.deepEqual(calls.get('a').filter(([cmd]) => ['fight_startlevel', 'arena_startarea', 'arena_getareatarget', 'fight_startareaarena'].includes(cmd)), [
+    ['fight_startlevel', {}], ['arena_startarea', {}], ['arena_getareatarget', {}],
+    ['fight_startareaarena', { targetId: 20, battleVersion: 9 }],
+  ]);
+});
+
+
+test('cloud item batches use scheduled quantities, preserve delayed reward failures and cap spending at owned stock', async () => {
+  const commands = [];
+  const game = {
+    getWebSocketStatus: () => 'connected', disconnect() {},
+    async sendMessageWithPromise(_id, cmd, params) {
+      commands.push([cmd, params]);
+      if (cmd === 'role_getroleinfo') return { body: { role: {
+        items: { 2001: { quantity: 12 }, 1011: { quantity: 5 }, 1001: { quantity: 3 } },
+        statistics: { 'artifact:point': 20 },
+      } } };
+      if (cmd === 'artifact_exchange') throw new Error('服务器错误: 200400 - 操作太快');
+      return {};
+    },
+  };
+  let now = 0;
+  const result = await executeScheduledTask({
+    tokenIds: ['a'], settings: { selectedTasks: ['batchOpenBox', 'batchFish', 'batchRecruit'], executionMode: 'account' },
+    batchSettings: { boxCount: 12, fishCount: 5, recruitCount: 4, actionDelay: 0 },
+  }, 'owner', { getAllTokens: () => [{ id: 'a', name: 'A' }] }, game, {
+    accountSessionOptions: { now: () => now, wait: async ms => { now += ms; } },
+  });
+  assert.deepEqual(result.results.map(task => task.status), ['ok', 'partial', 'incomplete']);
+  assert.match(result.results[1].accounts.details[0].reason, /200400/);
+  assert.deepEqual(commands.filter(([cmd]) => ['item_openbox', 'artifact_lottery', 'hero_recruit'].includes(cmd)), [
+    ['item_openbox', { itemId: 2001, number: 10 }],
+    ['item_openbox', { itemId: 2001, number: 2 }],
+    ['artifact_lottery', { type: 1, lotteryNumber: 5, newFree: true }],
+    ['hero_recruit', { recruitType: 1, recruitNumber: 3 }],
+  ]);
+});
+
+test('cloud points-based opening uses the scheduled target and leaves insufficient stock untouched', async () => {
+  const calls = [];
+  const game = {
+    getWebSocketStatus: () => 'connected', disconnect() {},
+    async sendMessageWithPromise(id, cmd, params) {
+      if (cmd === 'role_getroleinfo') return { data: { role: { items: id === 'a'
+        ? { 2001: { quantity: 10 }, 2002: { quantity: 10 } }
+        : { 2001: { quantity: 10 } } } } };
+      if (cmd === 'item_openbox') calls.push([id, params]);
+      return {};
+    },
+  };
+  let now = 0;
+  const result = await executeScheduledTask({
+    tokenIds: ['a', 'b'], settings: { selectedTasks: ['batchOpenBoxByPoints'] },
+    batchSettings: { targetBoxPoints: 110, actionDelay: 0 },
+  }, 'owner', { getAllTokens: () => [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] }, game, {
+    accountSessionOptions: { now: () => now, wait: async ms => { now += ms; } },
+  });
+  const details = new Map(result.results[0].accounts.details.map(account => [account.id, account]));
+  assert.equal(details.get('a').status, 'ok');
+  assert.equal(details.get('b').status, 'incomplete');
+  assert.deepEqual(calls, [
+    ['a', { itemId: 2001, number: 10 }],
+    ['a', { itemId: 2002, number: 10 }],
+  ]);
+});
+
+test('cloud three-fight arena prepares before picking a target and checks the resulting counters', async () => {
+  const calls = [];
+  let used = 2;
+  let version;
+  const game = {
+    getWebSocketStatus: () => 'connected', disconnect() {},
+    getBattleVersion: () => version, setBattleVersion: (_id, value) => { version = value; },
+    async sendMessageWithPromise(_id, cmd, params, _timeout, options) {
+      options.validateBeforeSend?.();
+      calls.push([cmd, params, options.requireBattleVersion]);
+      if (cmd === 'role_getroleinfo') return { role: { dailyTask: { dailyTime: 100 }, items: {},
+        statistics: { 'area:arena:last': used }, statisticsTime: { 'area:arena:last': 101 } } };
+      if (cmd === 'presetteam_getinfo') return { presetTeamInfo: { useTeamId: 1 } };
+      if (cmd === 'fight_startlevel') return { battleData: { version: 42 } };
+      if (cmd === 'arena_getareatarget') return [{ roleId: 11, rank: 1 }, { roleId: 22, rank: 80 }];
+      if (cmd === 'fight_startareaarena') used++;
+      return {};
+    },
+  };
+  let now = 0;
+  const result = await executeScheduledTask({ tokenIds: ['a'], settings: { selectedTasks: ['batcharenafight'] },
+    batchSettings: { battleDelay: 0 } }, 'owner', { getAllTokens: () => [{ id: 'a', name: 'A' }] }, game,
+  { accountSessionOptions: { now: () => now, wait: async ms => { now += ms; } } });
+  assert.equal(result.status, 'ok');
+  assert.deepEqual(result.results[0].accounts.details[0].arena, { planned: 1, confirmed: 1 });
+  assert.deepEqual(calls.filter(([cmd]) => /arena|fight_startlevel/.test(cmd)), [
+    ['fight_startlevel', {}, undefined],
+    ['arena_startarea', {}, undefined],
+    ['arena_getareatarget', {}, undefined],
+    ['fight_startareaarena', { targetId: 22 }, true],
+  ]);
+});
+
+test('cloud reward batches preserve confirmed claims and distinguish rejection, timeout and already claimed', async () => {
+  const ids = [];
+  const game = {
+    getWebSocketStatus: () => 'connected', disconnect() {},
+    async sendMessageWithPromise(_id, cmd, params) {
+      if (cmd === 'role_getroleinfo') return { role: { roleId: 1 } };
+      if (cmd !== 'charge_claimaddup') return {};
+      ids.push(params.id);
+      if (params.id === 2) throw new Error('服务器错误: 200400 - 操作太快');
+      if (params.id === 3) throw new Error('请求超时');
+      if (params.id > 3) throw new Error('服务器错误: 800 - 今日已领取');
+      return {};
+    },
+  };
+  let now = 0;
+  const result = await executeScheduledTask({ tokenIds: ['a'], settings: { selectedTasks: ['charge_claimaddup_rewards'] },
+    batchSettings: { actionDelay: 0 } }, 'owner', { getAllTokens: () => [{ id: 'a', name: 'A' }] }, game,
+  { accountSessionOptions: { now: () => now, wait: async ms => { now += ms; } } });
+  const outcome = result.results[0].accounts.details[0];
+  assert.equal(outcome.status, 'partial');
+  assert.deepEqual(outcome.steps.slice(0, 4).map(step => step.status), ['ok', 'error', 'unverified', 'skip']);
+  assert.deepEqual(ids, Array.from({ length: 15 }, (_, index) => index + 1));
 });
 
 test('daily rewards recover from 200400 on a role read and a rejected claim with the same reward ID', async () => {

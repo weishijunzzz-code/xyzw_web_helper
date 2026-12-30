@@ -63,7 +63,7 @@ export function prefetchDailyConfig({ loadConfig = loadDailyTaskConfig, clock = 
 }
 
 export async function reconcileDailyRewards({ readRole, claim, selection, checkOnly, loadConfig = loadDailyTaskConfig, wait = sleep,
-  measure = (_name, execute) => execute() }) {
+  measure = (_name, execute) => execute(), stopped = () => false }) {
   const steps = new Map();
   const attempts = new Map();
   const selected = selection && new Set(selection);
@@ -102,7 +102,7 @@ export async function reconcileDailyRewards({ readRole, claim, selection, checkO
   };
   const includes = item => all || selected.has(item.name) || selected.has(item.group);
   const checkItem = item => readOnly.has(item.name) || readOnly.has(item.group);
-  const canClaim = item => includes(item) && item.status === 'claimable' &&
+  const canClaim = item => !stopped() && includes(item) && item.status === 'claimable' &&
     !attempts.has(item.name) && !steps.has(item.name) && !checkItem(item);
   const record = (name, status, reason, { requestSent = false, serverRejected = false, verified = false, attempted = requestSent } = {}) =>
     steps.set(name, { name, stage: 'reward', status, reason, attempted, requestSent, serverRejected, verified });
@@ -132,12 +132,13 @@ export async function reconcileDailyRewards({ readRole, claim, selection, checkO
   };
   try {
     current = await read();
-    for (let round = 0; round < 2; round++) {
+    for (let round = 0; round < 2 && !stopped(); round++) {
       let verifyBothTiers = false;
       for (let phase = 0; phase < current.phases.length; phase++) {
         let sent = false;
         let allAcknowledged = true;
         for (const item of current.phases[phase]) {
+          if (stopped()) break;
           if (!canClaim(item)) continue;
           const validateRetry = async () => {
             const fresh = (await read()).phases[phase].find(entry => entry.name === item.name);
@@ -156,7 +157,7 @@ export async function reconcileDailyRewards({ readRole, claim, selection, checkO
             result.serverRejected = error.priorRequestRejected === true || (result.requestSent && rejected);
             if (error.dailyReset || error.rewardStateRead) throw error;
           }
-          sent = true;
+          sent ||= result.requestSent;
         }
         if (!sent) continue;
         // Weekly eligibility can come from the same snapshot when daily tier requests all succeeded.
@@ -166,7 +167,7 @@ export async function reconcileDailyRewards({ readRole, claim, selection, checkO
         }
         current = await read(verifyBothTiers ? '回读日常和周常档位' : rewardReadSteps[phase]);
       }
-      if (round === 0) {
+      if (round === 0 && !stopped()) {
         const relevantItems = current.phases.flat().filter(includes);
         const alreadySettled = relevantItems.length > 0 && relevantItems.every(item => item.status === 'claimed');
         if (alreadySettled) break;
@@ -182,16 +183,17 @@ export async function reconcileDailyRewards({ readRole, claim, selection, checkO
       } else if (checkItem(item)) {
         record(item.name, 'unverified', '上一轮领奖结果未确认，本轮已核对游戏状态', { attempted: true });
       } else if (result) {
-        record(item.name, result.serverRejected ? 'error' : 'unverified', result.error?.message || '游戏尚未确认奖励到账', result);
+        const unsentAfterStop = result.error?.runStopped && !result.requestSent;
+        record(item.name, unsentAfterStop ? 'skip' : result.serverRejected ? 'error' : 'unverified', result.error?.message || '游戏尚未确认奖励到账', result);
       } else {
-        record(item.name, 'skip', '当前积分或任务进度未达到领取条件');
+        record(item.name, 'skip', stopped() ? '用户停止本轮，尚未领取' : '当前积分或任务进度未达到领取条件');
       }
     }
     if (all) {
       const remaining = current.tasks.filter(task => task.status === 'pending').length;
       const pending = current.phases.map(phase => phase.filter(item => item.status === 'claimable').length);
       const review = remaining || pending.some(Boolean);
-      record(DAILY_REWARD_CHECK, review ? 'incomplete' : 'ok', review
+      record(DAILY_REWARD_CHECK, stopped() ? 'skip' : review ? 'incomplete' : 'ok', stopped() ? '用户停止本轮，已核对发出的领奖请求' : review
         ? `未完成任务 ${remaining} 项，待领任务积分 ${pending[0]} 项、日常奖励 ${pending[1]} 档、周常奖励 ${pending[2]} 档`
         : '游戏已确认本轮任务和领奖状态');
     }

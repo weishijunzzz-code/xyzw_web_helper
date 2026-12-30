@@ -45,6 +45,9 @@ export function createTasksCampChallenge(deps) {
             ...deps.campChallengeOptions,
             send: (cmd, params, timeout, options) => tokenStore.sendMessageWithPromise(tokenId, cmd, params, timeout, options),
             settings, stopped: () => shouldStop.value,
+            prepareBattle: tokenStore.prepareBattleVersion && (() => tokenStore.prepareBattleVersion(tokenId)),
+            connectionRevision: tokenStore.connectionRevision,
+            restoreFormation: tokenStore.restoreCampFormation && ((teamId, expectedTeamId) => tokenStore.restoreCampFormation(tokenId, teamId, expectedTeamId)),
             log: (text, type) => addLog({ time: new Date().toLocaleTimeString(), message: `[${token?.name || tokenId}] ${text}`, type }),
           });
           deps.accountOutcomes[tokenId] = outcome;
@@ -63,7 +66,7 @@ export function createTasksCampChallenge(deps) {
     }
     message.info('批量营地挑战结束，结果以账号明细为准');
     // Preserve the existing reward-claim operation; it must not overwrite challenge outcomes.
-    await batchCampClaimTasks();
+    if (!shouldStop.value) await batchCampClaimTasks();
   };
 
   /**
@@ -204,12 +207,9 @@ export function createTasksCampChallenge(deps) {
           // 还原存档阵容（必须在关闭连接前）
           if (switchedFormation && originalTeamId) {
             try {
-              await tokenStore.sendMessageWithPromise(
-                tokenId,
-                "presetteam_saveteam",
-                { teamId: Number(originalTeamId) },
-                5000,
-              );
+              const teamId = Number(originalTeamId);
+              if (shouldStop.value && tokenStore.restoreFormation) await tokenStore.restoreFormation(tokenId, teamId);
+              else await tokenStore.sendMessageWithPromise(tokenId, "presetteam_saveteam", { teamId }, 5000);
               addLog({
                 time: new Date().toLocaleTimeString(),
                 message: `${token.name} 已还原存档阵容: 阵容${originalTeamId}`,

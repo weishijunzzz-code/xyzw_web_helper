@@ -252,8 +252,11 @@ export class GameManager {
     const battleCommands = ["fight_startareaarena", "fight_startpvp", "fight_starttower", "fight_startboss", "fight_startlegionboss", "fight_startdungeon"];
     if (battleCommands.includes(cmd)) {
       const gd = this.gameData.get(tokenId);
-      if (gd?.battleVersion) {
-        params = { battleVersion: gd.battleVersion, ...params };
+      const version = options.requireBattleVersion ? conn.preparedBattleVersion : gd?.battleVersion;
+      if (version) {
+        params = { battleVersion: version, ...params };
+      } else if (options.requireBattleVersion) {
+        throw Object.assign(new Error('本连接未准备战斗版本，未发送命令'), { requestSent: false });
       } else {
         try {
           const levelResp = await conn.client.sendWithPromise("fight_startlevel", {}, 8000, sendOptions);
@@ -436,6 +439,12 @@ export class GameManager {
   setBattleVersion(tokenId, version, userId) {
     const gd = this.getGameData(tokenId, userId);
     if (gd) gd.battleVersion = version;
+    const conn = connectionFor(this, tokenId, userId);
+    if (conn) conn.preparedBattleVersion = version;
+  }
+
+  getBattleVersion(tokenId, userId) {
+    return connectionFor(this, tokenId, userId)?.preparedBattleVersion;
   }
 
   async sendGetRoleInfo(tokenId, userId) {

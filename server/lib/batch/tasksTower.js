@@ -1,4 +1,6 @@
 import { runAccountBatch } from "../../../src/utils/batch/runAccountBatch.js";
+import { gameErrorCode } from "../accountSessions.js";
+import { readTaskRole, taskCommandError, waitForTask } from "./taskState.js";
 import { getMergeBoxOpenPosition, runWeirdTowerItems } from "../../../src/utils/batch/weirdTowerItems.js";
 /**
  * 爬塔类任务
@@ -32,267 +34,102 @@ export function createTasksTower(deps) {
   /**
    * 爬塔
    */
-  const climbTower = async () => {
-    if (selectedTokens.value.length === 0) return;
 
-    isRunning.value = true;
-    shouldStop.value = false;
-
-    selectedTokens.value.forEach((id) => {
-      tokenStatus.value[id] = "waiting";
-    });
-
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
-
-      tokenStatus.value[tokenId] = "running";
-
-      const token = tokens.value.find((t) => t.id === tokenId);
-      // 加载该Token的独立配置，如果未找到则回退到currentSettings
-      const tokenSettings = (await loadSettings?.(tokenId)) || currentSettings;
-
+  const climbTower = () => {
+    deps.accountOutcomes ||= {};
+    return runAccountBatch(deps, '爬塔', async ({ tokenId, send, stopped }) => {
+      const steps = [];
+      let confirmed = 0;
+      let switched = false;
+      let originalFormation;
+      let role;
+      let energy;
+      let limited = false;
+      const claimed = new Set();
+      const refresh = async () => {
+        role = await readTaskRole(tokenStore, tokenId);
+        const reportedEnergy = role.tower?.energy;
+        const value = Number(reportedEnergy);
+        if (reportedEnergy == null || reportedEnergy === '' || !Number.isSafeInteger(value) || value < 0) throw new Error('无法确认剩余爬塔体力');
+        energy = value;
+      };
       try {
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== 开始爬塔: ${token.name} ===`,
-          type: "info",
-        });
-
-        await ensureConnection(tokenId);
-
-        const teamInfo = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "presetteam_getinfo",
-          {},
-          5000,
-        );
-        if (!teamInfo || !teamInfo.presetTeamInfo) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `阵容信息异常: ${JSON.stringify(teamInfo)}`,
-            type: "warning",
-          });
+        await refresh();
+        if (energy === 0) return { status: 'skip', reason: '游戏确认没有爬塔体力' };
+        const settings = (await loadSettings?.(tokenId)) || currentSettings.value;
+        const target = Number(settings?.towerFormation ?? 1);
+        const team = await send('presetteam_getinfo', {}, 5000);
+        originalFormation = Number(team?.presetTeamInfo?.useTeamId);
+        if (!Number.isInteger(originalFormation) || originalFormation < 1) throw new Error('无法确认原爬塔阵容');
+        if (originalFormation !== target) {
+          await send('presetteam_saveteam', { teamId: target }, 5000);
+          switched = true;
         }
+        await send('tower_getinfo', {}, 5000);
 
-        const currentFormation = teamInfo?.presetTeamInfo?.useTeamId;
-        let Isswitching = false;
-        if (currentFormation === tokenSettings.towerFormation) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `当前已是阵容${tokenSettings.towerFormation}，无需切换`,
-            type: "info",
-          });
-        } else {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "presetteam_saveteam",
-            { teamId: tokenSettings.towerFormation },
-            5000,
-          );
-          Isswitching = true;
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `成功切换到阵容${tokenSettings.towerFormation}`,
-            type: "info",
-          });
-        }
-
-        // Initial check
-        await tokenStore
-          .sendMessageWithPromise(tokenId, "tower_getinfo", {}, 5000)
-          .catch(() => {});
-        let roleInfo = await tokenStore.sendGetRoleInfo(tokenId);
-        let energy = roleInfo?.role?.tower?.energy || 0;
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 初始体力: ${energy}`,
-          type: "info",
-        });
-
-        let count = 0;
-        const MAX_CLIMB = 100;
-        let consecutiveFailures = 0;
-        let retriedRateLimit = false;
-        let rateLimitFailure;
-
-        while (energy > 0 && count < MAX_CLIMB && !shouldStop.value) {
+        while (energy > 0 && confirmed < 100 && !stopped()) {
+          await tokenStore.prepareBattleVersion?.(tokenId);
+          const before = energy;
           try {
-            await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "fight_starttower",
-              {},
-              5000,
-            );
-            count++;
-            consecutiveFailures = 0;
-            retriedRateLimit = false;
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 爬塔第 ${count} 次`,
-              type: "info",
-            });
-
-            await new Promise((r) => setTimeout(r, 1000));
-
-            // Refresh energy
-            // 默认每5次刷新一次，或体力不足时刷新
-            if (count % 5 === 0) {
-               try {
-                  roleInfo = await tokenStore.sendGetRoleInfo(tokenId);
-                  energy = roleInfo?.role?.tower?.energy || 0;
-               } catch (e) {
-                 // 忽略刷新失败
-               }
-            } else {
-               // 尝试从本地缓存获取最新的体力信息（如果其他地方更新了）
-               const storeRoleInfo = tokenStore.gameData?.roleInfo;
-               const storeEnergy = storeRoleInfo?.role?.tower?.energy;
-               
-               // 如果store中的体力大于当前预计剩余体力，说明可能有额外恢复/奖励，使用store的值
-               if (storeEnergy !== undefined && storeEnergy > (energy - 1)) {
-                   energy = storeEnergy;
-               } else {
-                   // 本地扣除体力
-                   energy--;
-               }
-            }
-          } catch (err) {
-            if (err.message && err.message.includes("200400")) {
-              if (retriedRateLimit) {
-                rateLimitFailure = err;
-                break;
-              }
-              retriedRateLimit = true;
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 操作过快 (200400)，等待5秒后重试...`,
-                type: "warning",
-              });
-              await new Promise((r) => setTimeout(r, 5000));
-              try {
-                roleInfo = await tokenStore.sendGetRoleInfo(tokenId);
-                const currentRole = roleInfo?.role || roleInfo?.body?.role || roleInfo?.data?.role;
-                const currentEnergy = currentRole?.tower?.energy;
-                if (!Number.isFinite(currentEnergy) || currentEnergy < 0) throw new Error('无法确认剩余爬塔体力');
-                energy = currentEnergy;
-              } catch (error) {
-                rateLimitFailure = new Error(`爬塔限频后未能核对体力，已停止重试：${error.message}`);
-                break;
-              }
+            await tokenStore.sendMessageWithPromise(tokenId, 'fight_starttower', {}, 5000, { requireBattleVersion: true });
+          } catch (error) {
+            const code = gameErrorCode(error);
+            if (code === 200400 && !limited && !stopped()) {
+              limited = true;
+              await waitForTask(5000);
+              if (!stopped()) await refresh();
               continue;
             }
-
-            // 处理"上座塔奖励未领取"错误 (1500040)
-            if (err.message && err.message.includes("1500040")) {
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 上座塔奖励未领取，尝试自动领取并等待...`,
-                type: "warning",
-              });
-              
-              // 尝试获取当前塔层数
-              try {
-                // 如果本地没有roleInfo，尝试获取一次
-                if (!roleInfo) {
-                   roleInfo = await tokenStore.sendGetRoleInfo(tokenId);
-                }
-                const towerId = roleInfo?.role?.tower?.id;
-                
-                if (towerId !== undefined) {
-                   const rewardFloor = Math.floor(towerId / 10);
-                   if (rewardFloor > 0) {
-                      addLog({
-                        time: new Date().toLocaleTimeString(),
-                        message: `${token.name} 尝试领取第 ${rewardFloor} 层奖励`,
-                        type: "info",
-                      });
-                      // 发送领取请求，不等待响应，因为可能通过事件处理了
-                      await tokenStore.sendMessage(tokenId, "tower_claimreward", { rewardId: rewardFloor });
-                   }
-                }
-              } catch (e) {
-                 // 忽略获取信息失败
+            if (code === 1500040 && !stopped()) {
+              if (!role.tower?.id) await refresh();
+              const id = Math.floor(Number(role.tower?.id) / 10);
+              if (id > 0 && !claimed.has(id)) {
+                claimed.add(id);
+                await send('tower_claimreward', { rewardId: id }, 8000);
+                await refresh();
+                continue;
               }
-
-              // 等待较长时间让领取生效
-              await new Promise((r) => setTimeout(r, 3000));
-              
-              // 刷新角色信息以更新状态
+            }
+            const step = taskCommandError('爬塔战斗', error);
+            if (step.status === 'unverified') {
               try {
-                 roleInfo = await tokenStore.sendGetRoleInfo(tokenId);
-                 energy = roleInfo?.role?.tower?.energy || 0;
-              } catch (e) {}
-
-              // 重置连续失败计数，因为这是一个可恢复的错误
-              consecutiveFailures = 0;
-              continue;
+                await refresh();
+                if (energy < before) {
+                  confirmed++;
+                  steps.push({ name: '爬塔战斗', status: 'ok', reason: '游戏已确认体力扣除，本轮停止追加战斗' });
+                  break;
+                }
+              } catch {}
             }
-
-            consecutiveFailures++;
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `战斗出错: ${err.message} (重试 ${consecutiveFailures}/3)`,
-              type: "warning",
-            });
-
-            if (consecutiveFailures >= 3) {
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 连续失败次数过多，停止爬塔`,
-                type: "error",
-              });
-              break;
-            }
-
-            await new Promise((r) => setTimeout(r, 2000));
-
-            try {
-              roleInfo = await tokenStore.sendGetRoleInfo(tokenId);
-              energy = roleInfo?.role?.tower?.energy || 0;
-            } catch (e) {
-              // 忽略刷新失败
-            }
+            steps.push(step);
+            break;
           }
+          confirmed++;
+          energy--;
+          limited = false;
+          if (confirmed % 5 === 0 && !stopped()) await refresh();
+          if (energy > 0 && !stopped()) await waitForTask(1000);
         }
-        if (Isswitching) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "presetteam_saveteam",
-            { teamId: currentFormation },
-            5000,
-          );
-        }
-        if (rateLimitFailure) throw rateLimitFailure;
-        tokenStatus.value[tokenId] = "completed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== ${token.name} 爬塔结束，共 ${count} 次 ===`,
-          type: "success",
-        });
       } catch (error) {
-        console.error(error);
-        tokenStatus.value[tokenId] = "failed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 爬塔失败: ${error.message}`,
-          type: "error",
-        });
+        steps.push(taskCommandError('准备、读取或领取爬塔奖励', error));
       } finally {
+        if (switched) {
+          try {
+            if (stopped() && tokenStore.restoreFormation) await tokenStore.restoreFormation(tokenId, originalFormation);
+            else await send('presetteam_saveteam', { teamId: originalFormation }, 5000);
+          } catch (error) { steps.push(taskCommandError('还原爬塔阵容', error)); }
+        }
         tokenStore.closeWebSocketConnection(tokenId);
         releaseConnectionSlot();
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
-          type: "info",
-        });
       }
+      const issue = steps.find(step => step.status === 'error' || step.status === 'unverified');
+      let status = energy === 0 ? 'ok' : 'incomplete';
+      if (issue) status = confirmed ? 'partial' : issue.status;
+      else if (stopped() && !confirmed) status = 'skip';
+      const reason = '游戏确认爬塔 ' + confirmed + ' 场' + (issue ? '；' + issue.reason
+        : stopped() ? '；用户停止本轮' : energy > 0 ? '；剩余体力 ' + energy : '');
+      return { status, reason, steps };
     });
-
-    await Promise.all(taskPromises);
-
-    isRunning.value = false;
-    currentRunningTokenId.value = null;
-    message.success("批量爬塔结束");
   };
 
   /**

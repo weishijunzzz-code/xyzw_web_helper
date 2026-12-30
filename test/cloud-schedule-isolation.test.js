@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import process from 'node:process';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { acquireAccount } from '../server/lib/accountSessions.js';
 import { campCalendar } from '../server/lib/batch/campChallengeRunner.js';
 import { createRun, getRun, saveRun } from '../server/lib/executionHistory.js';
 import { PushService } from '../server/lib/pushService.js';
@@ -49,7 +50,7 @@ function fixture(plans, storage = db) {
       },
     },
   }, {
-    execute: (task, owner) => new Promise((resolve, reject) => calls.push({ task, owner, resolve, reject })),
+    execute: (task, owner, _db, _game, options) => new Promise((resolve, reject) => calls.push({ task, owner, resolve, reject, options })),
     createCron(expression, handler) {
       ticks.set(expression, handler);
       return { nextRun: () => new Date('2026-11-24T10:00:00Z'), stop: () => stopped.push(expression) };
@@ -127,6 +128,120 @@ test('same-user triggers queue in order and deduplicate manual requests while ot
   assert.equal(events.length, 5);
   assert(events.every(event => event.state === 'finished'));
   assert.equal(events.filter(event => event.owner === plans.bob).length, 1);
+});
+
+test('stopping is scoped to the chosen run and preserves future cron triggers', async () => {
+  const plans = makePlans();
+  const { request, tick, calls } = fixture(plans);
+  const running = request('post', '/:id/run').data;
+  const waiting = request('post', '/:id/run', { task: plans.second }).data;
+  const stop = (runId, extras) => request('post', '/:id/runs/:runId/stop', { runId, ...extras });
+
+  assert.equal(stop(running.runId, { userId: plans.bob, task: plans.other }).code, 404);
+  assert.equal(stop(running.runId, { task: plans.second }).code, 404);
+  assert.deepEqual(stop(waiting.runId, { task: plans.second }).data, {
+    runId: waiting.runId, state: 'finished', status: 'stopped',
+  });
+  assert.equal(getRun(db, plans.alice, plans.second.id, waiting.runId).result.summary.results[0].accounts.details[0].stage, 'not_started');
+  assert.equal(stop(running.runId).data.state, 'stopping');
+  assert.equal(stop(running.runId).data.state, 'stopping');
+  assert.equal(calls[0].options.isStopped(), true);
+  assert.equal(request('get', '/:id/runs/:runId', { runId: running.runId }).data.state, 'stopping');
+  assert.equal(request('get', '/').data.find(task => task.id === plans.first.id).activeRunState, 'stopping');
+
+  const results = [{ task: 'startBatch', status: 'ok', accounts: { details: [{ id: plans.first.tokenIds[0], status: 'ok' }] } }];
+  calls[0].resolve({ status: 'ok', results });
+  await setImmediate();
+  const saved = getRun(db, plans.alice, plans.first.id, running.runId);
+  assert.equal(saved.result.status, 'stopped');
+  assert.deepEqual(saved.result.summary.results, results);
+  assert.equal(stop(running.runId).data.state, 'finished');
+  assert.equal(db.getAllScheduledTasks(plans.alice).find(task => task.id === plans.first.id).enabled, true);
+  assert.equal(calls.length, 1);
+  tick(plans.first);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].options.isStopped(), false);
+  calls[1].resolve({ status: 'ok' });
+  await setImmediate();
+});
+
+test('stopping three workers fences queued writes and lets an in-flight reply finish', async () => {
+  const plans = makePlans();
+  const ids = [plans.first.tokenIds[0], 'extra-b-' + plans.first.id, 'extra-c-' + plans.first.id, 'extra-d-' + plans.first.id];
+  for (const id of ids.slice(1)) db.addToken({ id, name: id, token: 'fixture-extra' }, plans.alice);
+  const task = { ...plans.first, tokenIds: ids, settings: { selectedTasks: ['mondayFreeGift', 'weeklyFreeGift'],
+    executionMode: 'account', maxActive: 3, taskDelay: 0 } };
+  const waiting = [];
+  const sent = [];
+  const disconnected = [];
+  const game = {
+    getWebSocketStatus: () => 'connected',
+    setScheduledCommandPacer() {},
+    disconnect: id => disconnected.push(id),
+    async sendMessageWithPromise(id, command, _params, _timeout, options) {
+      if (command === 'role_getroleinfo') return { role: { roleId: 1 } };
+      if (command !== 'activity_claimrolluppack') return {};
+      if (id === ids[0]) {
+        options.validateBeforeSend();
+        sent.push(id);
+      }
+      await new Promise(resolve => waiting.push(resolve));
+      if (id !== ids[0]) {
+        options.validateBeforeSend();
+        sent.push(id);
+      }
+      return {};
+    },
+  };
+  const queue = createScheduledRunQueue(db, game, executeScheduledTask);
+  const { runId } = queue.submit(plans.alice, task, { source: 'manual' });
+  for (let turn = 0; turn < 30 && waiting.length < 3; turn++) await setImmediate();
+  assert.equal(waiting.length, 3);
+  queue.stop(plans.alice, task.id, runId);
+  waiting.forEach(resolve => resolve());
+  await setImmediate();
+  const result = getRun(db, plans.alice, task.id, runId).result;
+  assert.equal(result.status, 'stopped');
+  assert.deepEqual(sent, ids.slice(0, 1));
+  assert.deepEqual(new Set(disconnected), new Set(ids.slice(0, 3)));
+  assert.deepEqual(result.summary.results[0].accounts.details.map(account => account.status), ['ok', 'skip', 'skip', 'skip']);
+  assert(result.summary.results[1].accounts.details.every(account => account.stage === 'not_started'));
+});
+
+test('stopping a worker waiting for an account does not release another run’s lease', async () => {
+  const plans = makePlans();
+  const game = { getWebSocketStatus: () => assert.fail('stopped worker should not connect') };
+  const accountId = plans.first.tokenIds[0];
+  const release = await acquireAccount(game, plans.alice, accountId);
+  const queue = createScheduledRunQueue(db, game, executeScheduledTask);
+  const { runId } = queue.submit(plans.alice, plans.first, { source: 'manual' });
+  await setImmediate();
+  queue.stop(plans.alice, plans.first.id, runId);
+  await setImmediate();
+  assert.equal(getRun(db, plans.alice, plans.first.id, runId).result.status, 'stopped');
+  let acquired = false;
+  const waiting = acquireAccount(game, plans.alice, accountId).then(unlock => { acquired = true; unlock(); });
+  await setImmediate();
+  assert.equal(acquired, false);
+  release();
+  await waiting;
+  assert.equal(acquired, true);
+});
+
+test('startup finalizes a persisted stop request and keeps an interrupted write unverified', async () => {
+  const plans = makePlans();
+  const run = seedRun(plans.alice, plans.first, 'manual');
+  saveRun(db, plans.alice, { ...run, state: 'running', startedAt: new Date().toISOString(),
+    stopRequestedAt: new Date().toISOString(), progress: {
+      entries: [], active: [{ id: plans.first.tokenIds[0], name: 'A', stage: 'execution', task: 'startBatch' }],
+    } });
+  db.startScheduledRun(plans.alice, run.id);
+  const { calls } = fixture(plans);
+  await setImmediate();
+  assert.equal(calls.length, 0);
+  const stopped = getRun(db, plans.alice, plans.first.id, run.id);
+  assert.equal(stopped.result.status, 'stopped');
+  assert.deepEqual(stopped.result.summary.results.map(item => item.status), ['unverified', 'skip']);
 });
 
 test('retry shares the queue, deduplicates matching selections and preserves the parent result', async () => {
@@ -264,6 +379,97 @@ test('a seven-account camp run retains completed accounts and resumes only untou
   assert.equal(details.length, 7);
   assert.deepEqual(details.map(({ id }) => id), task.tokenIds);
   assert.deepEqual(details.map(({ status }) => status), ['ok', 'unverified', 'error', 'skip', 'skip', 'skip', 'skip']);
+});
+
+test('seven concurrent camp accounts recover, reject or preserve chances and retain their details on reload', async () => {
+  const plans = makePlans();
+  const owner = plans.alice;
+  const selectedTasks = ['batchCampChallenge'];
+  const tokenIds = Array.from({ length: 7 }, (_, index) => `${plans.first.id}-camp-recovery-${index}`);
+  const task = { ...plans.first, tokenIds, settings: { selectedTasks, maxActive: 3 } };
+  const [reconnect, refresh, repeated, unknownCode, lostBattle, weak, healthy] = tokenIds;
+  const state = new Map(tokenIds.map(id => [id, {
+    slot: 1, used: id === reconnect ? 8 : 9, attacks: [], simulations: [], formations: [], connections: 0,
+    defenders: { 11: { name: '甲', roleId: 111, challengeCnt: 0, failCnt: 0 }, 12: { name: '乙', roleId: 112, challengeCnt: 0, failCnt: 0 } },
+  }]));
+  for (const id of tokenIds) {
+    db.addToken({ id, name: id, token: 'fixture-camp' }, owner);
+    db.setKV(`daily-settings:${id}`, JSON.stringify({ arenaFormation: 2 }), owner);
+  }
+  const day = campCalendar(new Date());
+  const connected = new Set();
+  let maxConnections = 0, now = 0;
+  let finished;
+  const complete = new Promise(resolve => { finished = resolve; });
+  const game = {
+    push: { taskComplete: finished },
+    getWebSocketStatus: id => connected.has(id) ? 'connected' : 'disconnected',
+    connect(id) {
+      state.get(id).connections++;
+      connected.add(id);
+      maxConnections = Math.max(maxConnections, connected.size);
+    },
+    disconnect: id => connected.delete(id),
+    async sendMessageWithPromise(id, cmd, params, _timeout, options) {
+      options.validateBeforeSend?.();
+      const account = state.get(id);
+      if (cmd === 'role_getroleinfo') return { role: { roleId: id, lordWeaponId: 8 } };
+      if (cmd === 'presetteam_getinfo') return { presetTeamInfo: { useTeamId: account.slot,
+        presetTeamInfo: { [account.slot]: { teamInfo: { 0: { heroId: 201 } }, lordWeaponId: 8 } } } };
+      if (cmd === 'presetteam_saveteam') {
+        account.formations.push(params.teamId);
+        account.slot = params.teamId;
+      }
+      if (cmd === 'club_getinfo') return structuredClone({
+        club: { oppoMap: { [day.weekday]: { defenders: account.defenders } } },
+        siege: { attackMap: { [day.key]: { attackCnt: account.used } } },
+      });
+      if (cmd === 'club_gettargetteam') return { teamInfo: { heroId: params.targetId } };
+      if (cmd === 'fight_startpvp') {
+        account.simulations.push(params.targetId);
+        if (id === reconnect && account.simulations.length === 4) {
+          connected.delete(id);
+          throw new Error('请求超时（模拟连接中断）');
+        }
+        return { battleData: { result: { isWin: id !== weak } } };
+      }
+      if (cmd === 'club_attack') {
+        account.attacks.push(params.nodeId);
+        if (id === repeated || (id === refresh && account.attacks.length === 1)) return { code: 13000070 };
+        if (id === unknownCode) return { code: 13000090 };
+        account.used++;
+        account.defenders[params.nodeId].defeated = true;
+        if (id === lostBattle) throw new Error('请求超时（实战回包丢失）');
+        return { battleData: { result: { isWin: true } } };
+      }
+      return {};
+    },
+  };
+  const run = seedRun(owner, task, 'cron');
+  createScheduledRunQueue(db, game, (snapshot, userId, storage, manager, options) =>
+    executeScheduledTask(snapshot, userId, storage, manager, {
+      ...options, accountSessionOptions: { now: () => now, wait: async ms => { now += ms; } },
+    })).wake(owner);
+  await complete;
+  const { request } = fixture(plans);
+  const restored = request('get', '/:id/runs/:runId', { task, runId: run.id });
+  assert.equal(restored.code, 200);
+  const details = restored.data.result.summary.results[0].accounts.details;
+  assert.equal(maxConnections, 3);
+  assert.deepEqual(details.map(report => report.id), tokenIds);
+  assert.deepEqual(details.map(report => report.status), ['ok', 'ok', 'error', 'error', 'unverified', 'incomplete', 'ok']);
+  assert.deepEqual(tokenIds.map(id => state.get(id).attacks), [[11, 12], [11, 11], [11, 11], [11], [11], [], [11]]);
+  assert.deepEqual(state.get(reconnect).simulations, [111, 111, 111, 112, 112, 112, 112]);
+  assert.equal(state.get(reconnect).connections, 2);
+  assert.match(details[0].camp.firstConnectionIssue.reason, /模拟连接中断/);
+  assert.equal(details[0].camp.usedThisRun, 2);
+  assert.deepEqual(details[2].camp.battles.map(battle => battle.code), [13000070, 13000070]);
+  assert.equal(details[3].camp.battles[0].code, 13000090);
+  assert.equal(details[3].camp.remaining, 1);
+  assert.equal(details[4].camp.battles[0].requestState, 'unverified');
+  assert.equal(details[4].camp.usedThisRun, 1);
+  assert(details.every(report => report.camp.restore.status === 'ok'));
+  assert(tokenIds.every(id => state.get(id).slot === 1 && state.get(id).formations.join() === '2,1'));
 });
 
 test('a restart during account readiness can safely resume the same item', async () => {

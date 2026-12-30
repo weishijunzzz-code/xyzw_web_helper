@@ -104,6 +104,7 @@ export const scheduledTasksApi = {
   runs: (id, offset = 0) => api.get(`/scheduled-tasks/${id}/runs`, { params: { offset } }).then(r => r.data),
   getRun: (id, runId) => api.get(`/scheduled-tasks/${id}/runs/${runId}`).then(r => r.data),
   retry: (id, runId, selection) => api.post(`/scheduled-tasks/${id}/retry`, { runId, selection }).then(r => r.data),
+  stop: (id, runId) => api.post(`/scheduled-tasks/${id}/runs/${runId}/stop`).then(r => r.data),
   getAll: () => api.get("/scheduled-tasks").then((r) => r.data),
   create: (data) => api.post("/scheduled-tasks", data).then((r) => r.data),
   update: (id, data) =>
